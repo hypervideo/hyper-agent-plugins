@@ -1,0 +1,27 @@
+{
+  "name": "hyper",
+  "version": "0.1.0",
+  "description": "Connect your active Claude Code session directly into a live Hyper video call via Channels MCP",
+  "author": {
+    "name": "Hypervideo",
+    "url": "https://hyper.video"
+  },
+  "homepage": "https://github.com/hypervideo/hyper-agent-plugins/tree/main/harnesses/claude-code",
+  "repository": "https://github.com/hypervideo/hyper-agent-plugins",
+  "license": "MPL-2.0",
+  "keywords": [
+    "hyper",
+    "video-call",
+    "channels",
+    "mcp",
+    "voice"
+  ],
+  "mcpServers": {
+    "hyper": {
+      "command": "node",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/channel-server.mjs"
+      ]
+    }
+  }
+}

@@ -1,0 +1,45 @@
+{
+  "name": "@hypervideo/pi-hyper",
+  "version": "0.1.0",
+  "description": "Native Pi Coding Agent extension connecting Pi directly into live Hyper video calls with a live TUI status widget",
+  "keywords": [
+    "hyper",
+    "pi-extension",
+    "pi-package",
+    "video-call",
+    "voice"
+  ],
+  "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hypervideo/hyper-agent-plugins.git",
+    "directory": "harnesses/pi"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "bun test tests"
+  },
+  "dependencies": {
+    "@hypervideo/agent-bridge": "^0.1.0"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "pi": {
+    "extensions": [
+      "./dist/index.js"
+    ]
+  }
+}

@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TSC="$ROOT/node_modules/.bin/tsc"
+
+echo "==> 1/7 @hypervideo/agent-bridge"
+(cd "$ROOT/harnesses/agent-bridge" && "$TSC" -p tsconfig.build.json && chmod +x dist/cli.js && "$TSC" -p tsconfig.json --noEmit && bun test tests)
+
+echo "==> 2/7 OpenCode (@hypervideo/opencode-plugin)"
+(cd "$ROOT/harnesses/opencode" && "$TSC" -p tsconfig.build.json && "$TSC" -p tsconfig.json --noEmit && bun test tests)
+
+echo "==> 3/7 Claude Code (harnesses/claude-code)"
+(cd "$ROOT/harnesses/claude-code" && bun test tests)
+
+echo "==> 4/7 Antigravity (@hypervideo/antigravity-plugin)"
+(cd "$ROOT/harnesses/antigravity" && "$TSC" -p tsconfig.build.json && "$TSC" -p tsconfig.json --noEmit && bun test tests)
+
+echo "==> 5/7 Pi (@hypervideo/pi-hyper)"
+(cd "$ROOT/harnesses/pi" && "$TSC" -p tsconfig.build.json && "$TSC" -p tsconfig.json --noEmit && bun test tests)
+
+echo "==> 6/7 Hermes Agent (pure Python)"
+(cd "$ROOT" && python3 -m unittest discover -s harnesses/hermes -p 'test_*.py' -v)
+
+echo "==> 7/7 OpenAI Codex CLI (@hypervideo/codex-plugin)"
+(cd "$ROOT/harnesses/codex" && "$TSC" -p tsconfig.build.json && chmod +x dist/cli.js && "$TSC" -p tsconfig.json --noEmit && bun test tests)
+
+echo "All 7 harness packages built, typechecked, and passed tests."

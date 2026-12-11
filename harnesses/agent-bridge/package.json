@@ -1,0 +1,53 @@
+{
+  "name": "@hypervideo/agent-bridge",
+  "version": "0.1.0",
+  "description": "Zero-dependency TypeScript bridge, MCP/Channel server, and ACP connector linking coding-agent harnesses to live Hyper video calls",
+  "license": "MPL-2.0",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/hypervideo/hyper-agent-plugins.git",
+    "directory": "harnesses/agent-bridge"
+  },
+  "bin": {
+    "hyper-agent": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./protocol": {
+      "types": "./dist/protocol.d.ts",
+      "default": "./dist/protocol.js"
+    },
+    "./pairing": {
+      "types": "./dist/pairing.d.ts",
+      "default": "./dist/pairing.js"
+    },
+    "./session": {
+      "types": "./dist/session.d.ts",
+      "default": "./dist/session.js"
+    },
+    "./mcp-server": {
+      "types": "./dist/mcp-server.d.ts",
+      "default": "./dist/mcp-server.js"
+    },
+    "./acp-relay": {
+      "types": "./dist/acp-relay.d.ts",
+      "default": "./dist/acp-relay.js"
+    }
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json && chmod +x dist/cli.js",
+    "check": "tsc -p tsconfig.json --noEmit",
+    "test": "bun test tests"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

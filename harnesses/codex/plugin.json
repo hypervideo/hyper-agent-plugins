@@ -1,0 +1,9 @@
+{
+  "name": "hyper",
+  "version": "0.1.0",
+  "description": "Connect OpenAI Codex CLI to live Hyper video calls via native MCP tools and a zero-binary codex app-server / codex-acp bridge",
+  "author": "Hypervideo",
+  "license": "MPL-2.0",
+  "mcpServers": "./mcp.json",
+  "skills": "./skills"
+}

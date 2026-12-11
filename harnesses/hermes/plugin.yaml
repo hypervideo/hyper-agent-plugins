@@ -1,0 +1,19 @@
+name: hyper
+version: 0.1.0
+description: Connect Hermes Agent directly into live Hyper video calls as a native messaging platform and toolset (zero external dependencies)
+author: Hypervideo
+license: MPL-2.0
+entry: __init__.py
+requires_env: []
+platforms:
+  - hyper
+tools:
+  - hyper_call_join
+  - hyper_call_leave
+  - hyper_call_status
+  - hyper_post_chat
+  - hyper_call_tool
+hooks:
+  - on_tool_start
+  - on_tool_end
+  - on_shutdown

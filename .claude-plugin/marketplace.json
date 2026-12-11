@@ -1,0 +1,21 @@
+{
+  "name": "hypervideo-plugins",
+  "owner": {
+    "name": "Hypervideo",
+    "url": "https://hyper.video"
+  },
+  "metadata": {
+    "description": "Official Hypervideo plugins connecting coding agents to live Hyper video calls",
+    "version": "0.1.0"
+  },
+  "plugins": [
+    {
+      "name": "hyper",
+      "source": "./harnesses/claude-code",
+      "description": "Join live Hyper video calls natively from Claude Code via Channels MCP + /hyper:join, /hyper:leave, and zero-binary ACP fallback",
+      "version": "0.1.0",
+      "category": "collaboration",
+      "keywords": ["hyper", "video-call", "voice", "channel", "mcp", "acp"]
+    }
+  ]
+}
