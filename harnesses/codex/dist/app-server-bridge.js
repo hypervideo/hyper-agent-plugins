@@ -1593,7 +1593,7 @@ async function connectCodexAppServer(options) {
 async function connectCodexAcp(options) {
   return await runAcpRelay({
     link: options.link,
-    envToken: process.env.HYPER_AGENT_LINK_TOKEN,
+    envToken: options.envToken ?? process.env.HYPER_AGENT_LINK_TOKEN,
     command: [options.binary ?? "codex-acp"],
     agentName: "codex",
     cwd: options.cwd,

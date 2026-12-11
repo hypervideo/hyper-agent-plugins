@@ -1752,10 +1752,11 @@ class HyperMcpServer {
         };
       }
       case "hyper_call_reply": {
-        const answer = typeof args.answer === "string" ? args.answer : "";
-        if (!answer.trim()) {
+        const rawAnswer = typeof args.answer === "string" ? args.answer : typeof args.text === "string" ? args.text : "";
+        if (!rawAnswer.trim()) {
           throw new Error("`answer` must be a non-empty string.");
         }
+        const answer = rawAnswer;
         const turn = this.resolveActiveTurn(args.turn_id);
         if (!turn) {
           throw new Error("No active Hyper call turn is waiting for a reply.");
@@ -1921,6 +1922,8 @@ async function main(argv) {
     let approve = "ask";
     let cwd = process.cwd();
     let agentName;
+    let urlFlag;
+    let tokenFlag;
     const positional = [];
     let command = [];
     for (let i = 0;i < rest.length; i++) {
@@ -1931,20 +1934,36 @@ async function main(argv) {
       }
       if (arg === "--approve")
         approve = parseApprove(rest[++i]);
+      else if (arg.startsWith("--approve="))
+        approve = parseApprove(arg.slice("--approve=".length));
       else if (arg === "--cwd")
         cwd = rest[++i] ?? cwd;
+      else if (arg.startsWith("--cwd="))
+        cwd = arg.slice("--cwd=".length) || cwd;
       else if (arg === "--agent")
         agentName = rest[++i];
+      else if (arg.startsWith("--agent="))
+        agentName = arg.slice("--agent=".length);
+      else if (arg === "--url")
+        urlFlag = rest[++i];
+      else if (arg.startsWith("--url="))
+        urlFlag = arg.slice("--url=".length);
+      else if (arg === "--token")
+        tokenFlag = rest[++i];
+      else if (arg.startsWith("--token="))
+        tokenFlag = arg.slice("--token=".length);
       else
         positional.push(arg);
     }
-    if (positional.length === 0 || command.length === 0) {
-      throw new Error("Usage: hyper-agent connect [--approve ask|all|reject] [--cwd <dir>] <pairing-code|url> [token] -- <acp-cmd...>");
+    const linkPrimary = urlFlag ?? positional[0];
+    const linkToken = tokenFlag ?? (urlFlag ? positional[0] : positional[1]);
+    if (!linkPrimary || command.length === 0) {
+      throw new Error("Usage: hyper-agent connect [--approve ask|all|reject] [--cwd <dir>] [--url <url>] <pairing-code|url> [token] -- <acp-cmd...>");
     }
-    const linkInput = positional.length >= 2 ? `${positional[0]} ${positional[1]}` : positional[0];
+    const linkInput = linkToken ? `${linkPrimary} ${linkToken}` : linkPrimary;
     return await runAcpRelay({
       link: linkInput,
-      envToken: process.env.HYPER_AGENT_LINK_TOKEN,
+      envToken: tokenFlag ?? process.env.HYPER_AGENT_LINK_TOKEN,
       command,
       agentName,
       cwd,

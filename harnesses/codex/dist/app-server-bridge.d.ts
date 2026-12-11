@@ -36,6 +36,7 @@ export declare function connectCodexAppServer(options: CodexAppServerBridgeOptio
 /** Fallback helper connecting `codex-acp` directly without a native Rust binary. */
 export declare function connectCodexAcp(options: {
     readonly link: string;
+    readonly envToken?: string;
     readonly cwd?: string;
     readonly approve?: ApproveMode;
     readonly binary?: string;

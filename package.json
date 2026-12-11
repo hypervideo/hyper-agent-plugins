@@ -1,6 +1,6 @@
 {
   "name": "@hypervideo/hyper-agent-plugins",
-  "version": "0.1.0-preview.1",
+  "version": "0.1.0-preview.2",
   "private": true,
   "description": "Zero-auth coding-agent plugins connecting Claude Code, OpenCode, Antigravity, Pi, Hermes, and Codex CLI to live Hyper video calls",
   "license": "MPL-2.0",

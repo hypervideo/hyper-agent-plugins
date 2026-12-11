@@ -382,13 +382,14 @@ export async function connectCodexAppServer(
 /** Fallback helper connecting `codex-acp` directly without a native Rust binary. */
 export async function connectCodexAcp(options: {
   readonly link: string;
+  readonly envToken?: string;
   readonly cwd?: string;
   readonly approve?: ApproveMode;
   readonly binary?: string;
 }): Promise<number> {
   return await runAcpRelay({
     link: options.link,
-    envToken: process.env.HYPER_AGENT_LINK_TOKEN,
+    envToken: options.envToken ?? process.env.HYPER_AGENT_LINK_TOKEN,
     command: [options.binary ?? "codex-acp"],
     agentName: "codex",
     cwd: options.cwd,

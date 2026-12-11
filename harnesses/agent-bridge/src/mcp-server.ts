@@ -696,10 +696,16 @@ export class HyperMcpServer {
       }
 
       case "hyper_call_reply": {
-        const answer = typeof args.answer === "string" ? args.answer : "";
-        if (!answer.trim()) {
+        const rawAnswer =
+          typeof args.answer === "string"
+            ? args.answer
+            : typeof args.text === "string"
+              ? args.text
+              : "";
+        if (!rawAnswer.trim()) {
           throw new Error("`answer` must be a non-empty string.");
         }
+        const answer = rawAnswer;
         const turn = this.resolveActiveTurn(args.turn_id);
         if (!turn) {
           throw new Error("No active Hyper call turn is waiting for a reply.");

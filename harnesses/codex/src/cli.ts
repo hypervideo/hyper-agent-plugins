@@ -31,6 +31,8 @@ async function main(argv: readonly string[]): Promise<number> {
   let approve: ApproveMode = "ask";
   let cwd = process.cwd();
   let model: string | undefined;
+  let urlFlag: string | undefined;
+  let tokenFlag: string | undefined;
   let useAcp = false;
   const positional: string[] = [];
 
@@ -40,10 +42,26 @@ async function main(argv: readonly string[]): Promise<number> {
       const val = rest[++i];
       if (val === "ask" || val === "all" || val === "reject") approve = val;
       else throw new Error(`Invalid --approve "${val ?? ""}"`);
+    } else if (arg.startsWith("--approve=")) {
+      const val = arg.slice("--approve=".length);
+      if (val === "ask" || val === "all" || val === "reject") approve = val;
+      else throw new Error(`Invalid --approve "${val}"`);
     } else if (arg === "--cwd") {
       cwd = rest[++i] ?? cwd;
+    } else if (arg.startsWith("--cwd=")) {
+      cwd = arg.slice("--cwd=".length) || cwd;
     } else if (arg === "--model") {
       model = rest[++i];
+    } else if (arg.startsWith("--model=")) {
+      model = arg.slice("--model=".length);
+    } else if (arg === "--url") {
+      urlFlag = rest[++i];
+    } else if (arg.startsWith("--url=")) {
+      urlFlag = arg.slice("--url=".length);
+    } else if (arg === "--token") {
+      tokenFlag = rest[++i];
+    } else if (arg.startsWith("--token=")) {
+      tokenFlag = arg.slice("--token=".length);
     } else if (arg === "--acp") {
       useAcp = true;
     } else {
@@ -51,16 +69,20 @@ async function main(argv: readonly string[]): Promise<number> {
     }
   }
 
-  if (positional.length === 0) {
+  const linkPrimary = urlFlag ?? positional[0];
+  const linkToken = tokenFlag ?? (urlFlag ? positional[0] : positional[1]);
+
+  if (!linkPrimary) {
     throw new Error(`Missing pairing code or URL.\n\n${usage()}`);
   }
-  const link = positional.length >= 2 ? `${positional[0]} ${positional[1]}` : positional[0]!;
+  const link = linkToken ? `${linkPrimary} ${linkToken}` : linkPrimary;
+  const envToken = tokenFlag ?? process.env.HYPER_AGENT_LINK_TOKEN;
 
   if (useAcp) {
-    return await connectCodexAcp({ link, cwd, approve });
+    return await connectCodexAcp({ link, envToken, cwd, approve });
   }
 
-  const running = await connectCodexAppServer({ link, cwd, approve, model });
+  const running = await connectCodexAppServer({ link, envToken, cwd, approve, model });
   process.on("SIGINT", () => running.close());
   process.on("SIGTERM", () => running.close());
   return await running.done;
