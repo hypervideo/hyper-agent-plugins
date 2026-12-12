@@ -6,7 +6,7 @@
  *   hyper-codex connect [--approve ask|all|reject] [--cwd <dir>] [--model <id>] [--acp] <pairing-code>
  */
 
-import type { ApproveMode } from "@hypervideo/agent-bridge";
+import { type ApproveMode, requestZeroArgCallJoin } from "@hypervideo/agent-bridge";
 import { connectCodexAcp, connectCodexAppServer } from "./app-server-bridge.js";
 
 function usage(): string {
@@ -14,7 +14,7 @@ function usage(): string {
     "hyper-codex — connect OpenAI Codex CLI to live Hyper video calls",
     "",
     "Usage:",
-    "  hyper-codex connect [--approve ask|all|reject] [--cwd <dir>] [--model <id>] [--acp] <pairing-code|url> [token]",
+    "  hyper-codex connect [--approve ask|all|reject] [--cwd <dir>] [--model <id>] [--acp] [pairing-code|url] [token]",
   ].join("\n");
 }
 
@@ -69,11 +69,18 @@ async function main(argv: readonly string[]): Promise<number> {
     }
   }
 
-  const linkPrimary = urlFlag ?? positional[0];
-  const linkToken = tokenFlag ?? (urlFlag ? positional[0] : positional[1]);
+  let linkPrimary = urlFlag ?? positional[0];
+  let linkToken = tokenFlag ?? (urlFlag ? positional[0] : positional[1]);
 
   if (!linkPrimary) {
-    throw new Error(`Missing pairing code or URL.\n\n${usage()}`);
+    const approved = await requestZeroArgCallJoin({
+      agentName: "Codex",
+      vendor: "openai",
+      cwd,
+      onStatus: (msg) => process.stderr.write(`[hyper-codex] ${msg}\n`),
+    });
+    linkPrimary = approved.url;
+    linkToken = approved.token;
   }
   const link = linkToken ? `${linkPrimary} ${linkToken}` : linkPrimary;
   const envToken = tokenFlag ?? process.env.HYPER_AGENT_LINK_TOKEN;

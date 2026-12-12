@@ -16,8 +16,13 @@ import hashlib
 import json
 import os
 import re
+import socket
 import ssl
 import struct
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
@@ -25,6 +30,9 @@ from urllib.parse import parse_qs, urlparse
 
 LINK_PROTOCOL_VERSION = 1
 PAIRING_PREFIX = "hyper_link_v1."
+DEFAULT_HYPER_API_URL = "https://api.hyper.video"
+DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
+AGENT_OAUTH_SCOPES = "workspaces:read meetings:read meetings:write"
 WS_MAGIC_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 
 OPCODE_CONTINUATION = 0x0
@@ -707,3 +715,323 @@ class HyperCallBridge:
             self._recv_task.cancel()
         await self._ws.close(1000, "agent disconnected")
         self.phase = "closed"
+
+
+def is_direct_link_input(raw: str) -> bool:
+    trimmed = raw.strip()
+    return (
+        trimmed.startswith("hyper_link_v1.")
+        or trimmed.startswith("hyper-agent://")
+        or trimmed.startswith("ws://")
+        or trimmed.startswith("wss://")
+        or "HYPER_AGENT_LINK" in trimmed
+        or "hyper_link_v1." in trimmed
+        or "wss://" in trimmed
+    )
+
+
+def default_auth_file_path() -> str:
+    env_path = os.environ.get("HYPER_AUTH_FILE", "").strip()
+    return env_path or os.path.join(os.path.expanduser("~"), ".hyper", "auth.json")
+
+
+def _normalize_origin(raw: str) -> str:
+    parsed = urlparse(raw.strip().rstrip("/"))
+    if not parsed.scheme or not parsed.netloc:
+        raise ValueError(f"Invalid Hyper URL: {raw!r}")
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def load_stored_auth(auth_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    path = auth_path or default_auth_file_path()
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        if (
+            isinstance(data, dict)
+            and isinstance(data.get("apiUrl"), str)
+            and isinstance(data.get("authUrl"), str)
+            and isinstance(data.get("clientId"), str)
+            and isinstance(data.get("accessToken"), str)
+            and isinstance(data.get("expiresAtMs"), (int, float))
+        ):
+            return data
+    except Exception:
+        return None
+    return None
+
+
+def save_stored_auth(auth: Dict[str, Any], auth_path: Optional[str] = None) -> None:
+    path = auth_path or default_auth_file_path()
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(auth, indent=2) + "\n")
+
+
+def _http_json_sync(
+    url: str,
+    *,
+    method: str = "GET",
+    headers: Optional[Dict[str, str]] = None,
+    body: Optional[bytes] = None,
+    timeout: float = 15.0,
+) -> Tuple[int, Dict[str, Any]]:
+    req = urllib.request.Request(url, data=body, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", errors="replace")
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except Exception:
+            data = {"error_description": raw or str(err)}
+        return err.code, data
+
+
+async def discover_auth_origin(api_url: str) -> str:
+    origin = _normalize_origin(api_url)
+    try:
+        status, data = await asyncio.to_thread(
+            _http_json_sync,
+            f"{origin}/.well-known/oauth-protected-resource/mcp",
+            headers={"Accept": "application/json"},
+        )
+        if 200 <= status < 300:
+            servers = data.get("authorization_servers")
+            if isinstance(servers, list) and servers and isinstance(servers[0], str):
+                return _normalize_origin(servers[0])
+    except Exception:
+        pass
+
+    parsed = urlparse(origin)
+    host = parsed.hostname or ""
+    port_suffix = f":{parsed.port}" if parsed.port else ""
+    if host.startswith("api-"):
+        return f"{parsed.scheme}://auth-{host[len('api-'):]}{port_suffix}"
+    if host.startswith("api."):
+        return f"{parsed.scheme}://auth.{host[len('api.'):]}{port_suffix}"
+    return origin
+
+
+async def start_device_login(
+    *,
+    api_url: Optional[str] = None,
+    auth_url: Optional[str] = None,
+    auth_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    resolved_api = _normalize_origin(
+        api_url or os.environ.get("HYPER_API_URL") or DEFAULT_HYPER_API_URL
+    )
+    resolved_auth = (
+        _normalize_origin(auth_url)
+        if auth_url
+        else (
+            _normalize_origin(os.environ["HYPER_AUTH_URL"])
+            if os.environ.get("HYPER_AUTH_URL")
+            else await discover_auth_origin(resolved_api)
+        )
+    )
+
+    existing = load_stored_auth(auth_path)
+    if existing and existing.get("authUrl") == resolved_auth and existing.get("clientId"):
+        client_id = str(existing["clientId"])
+    else:
+        reg_status, reg_data = await asyncio.to_thread(
+            _http_json_sync,
+            f"{resolved_auth}/v1/auth/mcp/register",
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            body=json.dumps(
+                {
+                    "client_name": "Hyper Agent Plugin (Hermes)",
+                    "redirect_uris": ["http://127.0.0.1/callback"],
+                }
+            ).encode("utf-8"),
+        )
+        if not (200 <= reg_status < 300) or not reg_data.get("client_id"):
+            raise RuntimeError(f"OAuth client registration failed ({reg_status}): {reg_data}")
+        client_id = str(reg_data["client_id"])
+
+    form = urllib.parse.urlencode(
+        {
+            "client_id": client_id,
+            "resource": f"{resolved_api}/mcp",
+            "scope": AGENT_OAUTH_SCOPES,
+        }
+    ).encode("utf-8")
+    status, data = await asyncio.to_thread(
+        _http_json_sync,
+        f"{resolved_auth}/v1/auth/mcp/device/code",
+        method="POST",
+        headers={
+            "Content-Type": "application/x-www-form-urlencoded",
+            "Accept": "application/json",
+        },
+        body=form,
+    )
+    if not (200 <= status < 300):
+        raise RuntimeError(
+            f"Device login start failed ({status}): {data.get('error_description') or data.get('error')}"
+        )
+
+    return {
+        "apiUrl": resolved_api,
+        "authUrl": resolved_auth,
+        "clientId": client_id,
+        "deviceCode": str(data.get("device_code") or ""),
+        "userCode": str(data.get("user_code") or ""),
+        "verificationUri": str(data.get("verification_uri") or ""),
+        "verificationUriComplete": str(
+            data.get("verification_uri_complete") or data.get("verification_uri") or ""
+        ),
+        "intervalSeconds": max(1, int(data.get("interval") or 5)),
+        "expiresInSeconds": max(1, int(data.get("expires_in") or 600)),
+    }
+
+
+async def poll_device_login(
+    start: Dict[str, Any], *, auth_path: Optional[str] = None
+) -> Dict[str, Any]:
+    interval = max(1.0, float(start.get("intervalSeconds") or 5))
+    deadline = time.time() + float(start.get("expiresInSeconds") or 600)
+
+    while time.time() < deadline:
+        await asyncio.sleep(interval)
+        form = urllib.parse.urlencode(
+            {
+                "grant_type": DEVICE_GRANT_TYPE,
+                "client_id": start["clientId"],
+                "device_code": start["deviceCode"],
+            }
+        ).encode("utf-8")
+        status, data = await asyncio.to_thread(
+            _http_json_sync,
+            f"{start['authUrl']}/v1/auth/mcp/token",
+            method="POST",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            body=form,
+        )
+        if 200 <= status < 300 and isinstance(data.get("access_token"), str):
+            expires_in = float(data.get("expires_in") or 3600)
+            stored = {
+                "apiUrl": start["apiUrl"],
+                "authUrl": start["authUrl"],
+                "clientId": start["clientId"],
+                "accessToken": data["access_token"],
+                "expiresAtMs": int((time.time() + expires_in) * 1000),
+            }
+            save_stored_auth(stored, auth_path)
+            return stored
+
+        err = str(data.get("error") or "")
+        if err == "authorization_pending":
+            continue
+        if err == "slow_down":
+            interval += 5.0
+            continue
+        if err == "access_denied":
+            raise RuntimeError("Sign-in was denied in the browser.")
+        if err == "expired_token":
+            raise RuntimeError("Device sign-in code expired. Run hyper_call_login again.")
+        raise RuntimeError(
+            f"Device token exchange failed ({status}): {data.get('error_description') or err}"
+        )
+
+    raise RuntimeError("Device sign-in timed out before approval.")
+
+
+async def request_zero_arg_call_join(
+    *,
+    agent_name: str = "Hermes",
+    vendor: str = "unknown",
+    cwd: Optional[str] = None,
+    meeting_code: Optional[str] = None,
+    api_url: Optional[str] = None,
+    auth_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    stored = load_stored_auth(auth_path)
+    env_token = os.environ.get("HYPER_ACCESS_TOKEN", "").strip()
+    access_token = env_token or (stored.get("accessToken") if stored else None)
+    resolved_api = _normalize_origin(
+        api_url
+        or os.environ.get("HYPER_API_URL")
+        or (stored.get("apiUrl") if stored else None)
+        or DEFAULT_HYPER_API_URL
+    )
+    if not access_token:
+        raise RuntimeError(
+            "Not signed in to Hyper yet. Call `hyper_call_login` once, or pass a one-time `hyper_link_v1...` pairing code."
+        )
+    if not env_token and stored and float(stored["expiresAtMs"]) <= time.time() * 1000:
+        raise RuntimeError("Your Hyper sign-in expired. Call `hyper_call_login` to refresh it.")
+
+    payload: Dict[str, Any] = {
+        "agentName": agent_name,
+        "vendor": vendor,
+        "hostname": socket.gethostname(),
+    }
+    if cwd:
+        payload["cwd"] = cwd
+    if meeting_code:
+        payload["meetingCode"] = meeting_code
+
+    status, created = await asyncio.to_thread(
+        _http_json_sync,
+        f"{resolved_api}/v1/agent/join-requests",
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {access_token}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+        },
+        body=json.dumps(payload).encode("utf-8"),
+    )
+    if not (200 <= status < 300):
+        raise RuntimeError(
+            str(
+                created.get("error_description")
+                or created.get("error")
+                or f"Could not request call join ({status})"
+            )
+        )
+
+    request_id = str(created.get("requestId") or "")
+    expires_at_ms = float(created.get("expiresAtMs") or (time.time() + 90) * 1000)
+
+    while time.time() * 1000 < expires_at_ms + 5_000:
+        await asyncio.sleep(1.0)
+        poll_status, poll = await asyncio.to_thread(
+            _http_json_sync,
+            f"{resolved_api}/v1/agent/join-requests/{urllib.parse.quote(request_id, safe='')}",
+            headers={
+                "Authorization": f"Bearer {access_token}",
+                "Accept": "application/json",
+            },
+        )
+        if not (200 <= poll_status < 300):
+            raise RuntimeError(
+                str(
+                    poll.get("error_description")
+                    or poll.get("error")
+                    or f"Join approval poll failed ({poll_status})"
+                )
+            )
+        if poll.get("status") == "approved" and poll.get("url") and poll.get("token"):
+            return {
+                "url": str(poll["url"]),
+                "token": str(poll["token"]),
+                "meetingName": created.get("meetingName"),
+                "meetingCode": created.get("meetingCode"),
+            }
+        if poll.get("status") == "denied":
+            raise RuntimeError("Join request was denied in the call.")
+        if poll.get("status") == "expired":
+            raise RuntimeError("Join request expired before it was approved in the call.")
+
+    raise RuntimeError("Timed out waiting for approval in the Hyper call.")

@@ -1,4 +1,4 @@
-// harnesses/agent-bridge/src/protocol.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/protocol.ts
 var LINK_PROTOCOL_VERSION = 1;
 function makeHelloFrame(agent, approve, cwd) {
   return {
@@ -58,7 +58,7 @@ function parseLinkFrame(raw) {
 function serializeLinkFrame(frame) {
   return JSON.stringify(frame);
 }
-// harnesses/agent-bridge/src/pairing.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/pairing.ts
 function decodeBase64Url(encoded) {
   const padded = encoded.replaceAll("-", "+").replaceAll("_", "/");
   const mod = padded.length % 4;
@@ -140,7 +140,7 @@ function parsePairingInput(input, envToken) {
   }
   throw new Error("Unrecognized Hyper call link format. Expected a `hyper_link_v1...` pairing code, `hyper-agent://join?...` URI, or `wss://... <token>`.");
 }
-// harnesses/agent-bridge/src/ws-client.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/ws-client.ts
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as http from "node:http";
@@ -421,7 +421,7 @@ class WsClient extends EventEmitter {
     this.emit("close", code, reason);
   }
 }
-// harnesses/agent-bridge/src/link.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/link.ts
 import { EventEmitter as EventEmitter2 } from "node:events";
 var PING_INTERVAL_MS = 30000;
 
@@ -506,17 +506,46 @@ class HyperCallLink extends EventEmitter2 {
     clearInterval(this.pingTimer);
   }
 }
-// harnesses/agent-bridge/src/mcp-server.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/mcp-server.ts
 var BUILTIN_TOOLS = [
   {
+    name: "hyper_call_login",
+    description: "Sign in to your Hyper account once (RFC 8628 device flow) so you can join any active call with zero arguments via `hyper_call_join` and 1-click in-call approval.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        api_url: {
+          type: "string",
+          description: "Optional Hyper API origin (defaults to https://api.hyper.video or HYPER_API_URL)."
+        },
+        auth_url: {
+          type: "string",
+          description: "Optional Hyper Auth API origin (auto-discovered from api_url by default)."
+        },
+        wait: {
+          type: "boolean",
+          description: "If true, block until browser approval finishes; if false (default), return the verification URL immediately and keep polling in the background."
+        }
+      }
+    }
+  },
+  {
     name: "hyper_call_join",
-    description: "Connect this coding-agent session to a live Hyper video call using a pairing code (`hyper_link_v1...`), `hyper-agent://join?...` URI, or CLI snippet copied from the meeting's 'Connect local agent' dialog.",
+    description: "Connect this coding-agent session to a live Hyper video call. Call with NO arguments (if signed in via `hyper_call_login` / `hyper-agent login`) to pop a 1-click Approve prompt inside your active call, or pass a one-time pairing code (`hyper_link_v1...`) / meeting code.",
     inputSchema: {
       type: "object",
       properties: {
         link: {
           type: "string",
-          description: "Pairing code (`hyper_link_v1...`), `hyper-agent://join?...` URL, or link snippet from Hyper's 'Connect local agent' dialog."
+          description: "Optional. Omit when signed in to auto-find your active Hyper call (1-click approve), pass a meeting code (e.g. `xsyp-vjaq-ehba`), or paste a one-time `hyper_link_v1...` pairing code."
+        },
+        meeting_code: {
+          type: "string",
+          description: "Optional meeting short code when signed in and present in multiple calls."
+        },
+        api_url: {
+          type: "string",
+          description: "Optional Hyper API origin override."
         },
         token: {
           type: "string",
@@ -531,8 +560,7 @@ var BUILTIN_TOOLS = [
           enum: ["ask", "all", "reject"],
           description: "Optional tool permission policy announced to the call."
         }
-      },
-      required: ["link"]
+      }
     }
   },
   {
@@ -634,7 +662,7 @@ var BUILTIN_TOOLS = [
   }
 ];
 var BUILTIN_TOOL_NAMES = new Set(BUILTIN_TOOLS.map((t) => t.name));
-// harnesses/agent-bridge/src/acp-relay.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/acp-relay.ts
 import { spawn } from "node:child_process";
 import { randomBytes as randomBytes2 } from "node:crypto";
 import { chmodSync, rmSync } from "node:fs";
@@ -849,7 +877,7 @@ async function handlePermissionRequest(child, id, params, approve, customResolve
 `);
   }
 }
-// harnesses/antigravity/src/conversations-bridge.ts
+// hyper-plugins-harness-plugins/harnesses/antigravity/src/conversations-bridge.ts
 function normalizeBaseUrl(address) {
   const trimmed = address.trim().replace(/\/+$/, "");
   if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) {

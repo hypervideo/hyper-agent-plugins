@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 
-// harnesses/agent-bridge/src/acp-relay.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/acp-relay.ts
 import { spawn } from "node:child_process";
 import { randomBytes as randomBytes2 } from "node:crypto";
 import { chmodSync, rmSync } from "node:fs";
@@ -9,10 +9,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 
-// harnesses/agent-bridge/src/link.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/link.ts
 import { EventEmitter as EventEmitter2 } from "node:events";
 
-// harnesses/agent-bridge/src/protocol.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/protocol.ts
 var LINK_PROTOCOL_VERSION = 1;
 function makeHelloFrame(agent, approve, cwd) {
   return {
@@ -175,7 +175,7 @@ function makeToolCallUpdateFrame(sessionId, toolCallId, status, title) {
   };
 }
 
-// harnesses/agent-bridge/src/ws-client.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/ws-client.ts
 import { createHash, randomBytes } from "node:crypto";
 import { EventEmitter } from "node:events";
 import * as http from "node:http";
@@ -457,7 +457,7 @@ class WsClient extends EventEmitter {
   }
 }
 
-// harnesses/agent-bridge/src/link.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/link.ts
 var PING_INTERVAL_MS = 30000;
 
 class HyperCallLink extends EventEmitter2 {
@@ -542,7 +542,7 @@ class HyperCallLink extends EventEmitter2 {
   }
 }
 
-// harnesses/agent-bridge/src/pairing.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/pairing.ts
 var PAIRING_PREFIX = "hyper_link_v1.";
 function encodeBase64Url(text) {
   return Buffer.from(text, "utf8").toString("base64").replaceAll("+", "-").replaceAll("/", "_").replace(/=+$/, "");
@@ -638,7 +638,7 @@ function parsePairingInput(input, envToken) {
   throw new Error("Unrecognized Hyper call link format. Expected a `hyper_link_v1...` pairing code, `hyper-agent://join?...` URI, or `wss://... <token>`.");
 }
 
-// harnesses/agent-bridge/src/acp-relay.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/acp-relay.ts
 function choosePermissionOption(options, approve) {
   if (approve === "reject") {
     const reject = options.find((o) => typeof o.kind === "string" && o.kind.startsWith("reject"));
@@ -859,15 +859,262 @@ async function runMcpSocketProxy(socketPath) {
   });
 }
 
-// harnesses/agent-bridge/src/mcp-server.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/auth.ts
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir, hostname as osHostname } from "node:os";
+import { dirname, join as join2 } from "node:path";
+var DEFAULT_HYPER_API_URL = "https://api.hyper.video";
+var DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
+var AGENT_OAUTH_SCOPES = "workspaces:read meetings:read meetings:write";
+function defaultAuthFilePath() {
+  return process.env.HYPER_AUTH_FILE?.trim() || join2(homedir(), ".hyper", "auth.json");
+}
+function normalizeOrigin(raw) {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  const parsed = new URL(trimmed);
+  return parsed.origin;
+}
+function loadStoredAuth(authPath = defaultAuthFilePath()) {
+  try {
+    const raw = readFileSync(authPath, "utf8");
+    const parsed = JSON.parse(raw);
+    if (typeof parsed.apiUrl === "string" && typeof parsed.authUrl === "string" && typeof parsed.clientId === "string" && typeof parsed.accessToken === "string" && typeof parsed.expiresAtMs === "number") {
+      return parsed;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+function saveStoredAuth(auth, authPath = defaultAuthFilePath()) {
+  mkdirSync(dirname(authPath), { recursive: true, mode: 448 });
+  writeFileSync(authPath, `${JSON.stringify(auth, null, 2)}
+`, {
+    encoding: "utf8",
+    mode: 384
+  });
+}
+async function discoverAuthOrigin(apiUrl) {
+  const origin = normalizeOrigin(apiUrl);
+  try {
+    const res = await fetch(`${origin}/.well-known/oauth-protected-resource/mcp`, {
+      headers: { accept: "application/json" }
+    });
+    if (res.ok) {
+      const json = await res.json();
+      if (Array.isArray(json.authorization_servers) && typeof json.authorization_servers[0] === "string") {
+        return normalizeOrigin(json.authorization_servers[0]);
+      }
+    }
+  } catch {}
+  const parsed = new URL(origin);
+  if (parsed.hostname.startsWith("api-")) {
+    parsed.hostname = `auth-${parsed.hostname.slice("api-".length)}`;
+    return parsed.origin;
+  }
+  if (parsed.hostname.startsWith("api.")) {
+    parsed.hostname = `auth.${parsed.hostname.slice("api.".length)}`;
+    return parsed.origin;
+  }
+  return origin;
+}
+async function registerClient(authUrl) {
+  const res = await fetch(`${normalizeOrigin(authUrl)}/v1/auth/mcp/register`, {
+    method: "POST",
+    headers: { "content-type": "application/json", accept: "application/json" },
+    body: JSON.stringify({
+      client_name: "Hyper Agent Plugin",
+      redirect_uris: ["http://127.0.0.1/callback"]
+    })
+  });
+  if (!res.ok) {
+    const text = await res.text().catch(() => "");
+    throw new Error(`OAuth client registration failed (${res.status}): ${text}`);
+  }
+  const json = await res.json();
+  if (typeof json.client_id !== "string" || !json.client_id) {
+    throw new Error("OAuth client registration returned no client_id.");
+  }
+  return json.client_id;
+}
+async function startDeviceLogin(options) {
+  const apiUrl = normalizeOrigin(options?.apiUrl ?? process.env.HYPER_API_URL ?? DEFAULT_HYPER_API_URL);
+  const authUrl = options?.authUrl ? normalizeOrigin(options.authUrl) : process.env.HYPER_AUTH_URL ? normalizeOrigin(process.env.HYPER_AUTH_URL) : await discoverAuthOrigin(apiUrl);
+  const existing = loadStoredAuth(options?.authPath);
+  const clientId = existing && existing.authUrl === authUrl && existing.clientId ? existing.clientId : await registerClient(authUrl);
+  const form = new URLSearchParams({
+    client_id: clientId,
+    resource: `${apiUrl}/mcp`,
+    scope: AGENT_OAUTH_SCOPES
+  });
+  const res = await fetch(`${authUrl}/v1/auth/mcp/device/code`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/x-www-form-urlencoded",
+      accept: "application/json"
+    },
+    body: form.toString()
+  });
+  const json = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(`Device login start failed (${res.status}): ${String(json.error_description ?? json.error ?? res.statusText)}`);
+  }
+  return {
+    apiUrl,
+    authUrl,
+    clientId,
+    deviceCode: String(json.device_code ?? ""),
+    userCode: String(json.user_code ?? ""),
+    verificationUri: String(json.verification_uri ?? ""),
+    verificationUriComplete: String(json.verification_uri_complete ?? json.verification_uri ?? ""),
+    intervalSeconds: typeof json.interval === "number" && json.interval >= 1 ? json.interval : 5,
+    expiresInSeconds: typeof json.expires_in === "number" && json.expires_in > 0 ? json.expires_in : 600
+  };
+}
+function sleep(ms, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new Error("Cancelled"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new Error("Cancelled"));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+async function pollDeviceLogin(start, options) {
+  let intervalMs = Math.max(1000, start.intervalSeconds * 1000);
+  const deadline = Date.now() + start.expiresInSeconds * 1000;
+  while (Date.now() < deadline) {
+    await sleep(intervalMs, options?.signal);
+    const form = new URLSearchParams({
+      grant_type: DEVICE_GRANT_TYPE,
+      client_id: start.clientId,
+      device_code: start.deviceCode
+    });
+    const res = await fetch(`${start.authUrl}/v1/auth/mcp/token`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json"
+      },
+      body: form.toString()
+    });
+    const json = await res.json().catch(() => ({}));
+    if (res.ok && typeof json.access_token === "string") {
+      const expiresIn = typeof json.expires_in === "number" && json.expires_in > 0 ? json.expires_in : 3600;
+      const stored = {
+        apiUrl: start.apiUrl,
+        authUrl: start.authUrl,
+        clientId: start.clientId,
+        accessToken: json.access_token,
+        expiresAtMs: Date.now() + expiresIn * 1000
+      };
+      saveStoredAuth(stored, options?.authPath);
+      return stored;
+    }
+    const err = typeof json.error === "string" ? json.error : "";
+    if (err === "authorization_pending") {
+      continue;
+    }
+    if (err === "slow_down") {
+      intervalMs += 5000;
+      continue;
+    }
+    if (err === "access_denied") {
+      throw new Error("Sign-in was denied in the browser.");
+    }
+    if (err === "expired_token") {
+      throw new Error("Device sign-in code expired. Please run login again.");
+    }
+    throw new Error(`Device token exchange failed (${res.status}): ${String(json.error_description ?? err ?? res.statusText)}`);
+  }
+  throw new Error("Device sign-in timed out before approval.");
+}
+async function requestZeroArgCallJoin(options) {
+  const stored = loadStoredAuth(options.authPath);
+  const envToken = process.env.HYPER_ACCESS_TOKEN?.trim();
+  const accessToken = envToken || stored?.accessToken;
+  const apiUrl = normalizeOrigin(options.apiUrl ?? process.env.HYPER_API_URL ?? stored?.apiUrl ?? DEFAULT_HYPER_API_URL);
+  if (!accessToken) {
+    throw new Error("Not signed in to Hyper yet. Call `hyper_call_login` (or run `hyper-agent login`) once, or pass a one-time `hyper_link_v1...` pairing code.");
+  }
+  if (!envToken && stored && stored.expiresAtMs <= Date.now()) {
+    throw new Error("Your Hyper sign-in expired. Call `hyper_call_login` (or run `hyper-agent login`) to refresh it.");
+  }
+  const createRes = await fetch(`${apiUrl}/v1/agent/join-requests`, {
+    method: "POST",
+    headers: {
+      authorization: `Bearer ${accessToken}`,
+      "content-type": "application/json",
+      accept: "application/json"
+    },
+    body: JSON.stringify({
+      agentName: options.agentName,
+      ...options.vendor ? { vendor: options.vendor } : {},
+      ...options.cwd ? { cwd: options.cwd } : {},
+      hostname: options.hostname ?? osHostname(),
+      ...options.meetingCode ? { meetingCode: options.meetingCode } : {}
+    })
+  });
+  const created = await createRes.json().catch(() => ({}));
+  if (!createRes.ok) {
+    throw new Error(String(created.error_description ?? created.error ?? `Could not request call join (${createRes.status})`));
+  }
+  const requestId = String(created.requestId ?? "");
+  const meetingName = typeof created.meetingName === "string" ? created.meetingName : undefined;
+  const meetingCode = typeof created.meetingCode === "string" ? created.meetingCode : undefined;
+  const expiresAtMs = typeof created.expiresAtMs === "number" ? created.expiresAtMs : Date.now() + 90000;
+  options.onStatus?.(meetingName ? `Waiting for your 1-click approval inside "${meetingName}"…` : "Waiting for your 1-click approval inside your active Hyper call…");
+  while (Date.now() < expiresAtMs + 5000) {
+    await sleep(1000, options.signal);
+    const pollRes = await fetch(`${apiUrl}/v1/agent/join-requests/${encodeURIComponent(requestId)}`, {
+      headers: {
+        authorization: `Bearer ${accessToken}`,
+        accept: "application/json"
+      }
+    });
+    const poll = await pollRes.json().catch(() => ({}));
+    if (!pollRes.ok) {
+      throw new Error(String(poll.error_description ?? poll.error ?? `Join approval poll failed (${pollRes.status})`));
+    }
+    if (poll.status === "approved" && typeof poll.url === "string" && typeof poll.token === "string") {
+      return {
+        url: poll.url,
+        token: poll.token,
+        meetingName,
+        meetingCode
+      };
+    }
+    if (poll.status === "denied") {
+      throw new Error("Join request was denied in the call.");
+    }
+    if (poll.status === "expired") {
+      throw new Error("Join request expired before it was approved in the call.");
+    }
+  }
+  throw new Error("Timed out waiting for approval in the Hyper call.");
+}
+
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/mcp-server.ts
+import { spawn as spawn2 } from "node:child_process";
 import { randomUUID as randomUUID2 } from "node:crypto";
+import { closeSync, openSync, readdirSync, readFileSync as readFileSync2, readSync, statSync } from "node:fs";
+import { homedir as homedir2 } from "node:os";
+import { join as join3, resolve } from "node:path";
 import { createInterface as createInterface2 } from "node:readline";
 
-// harnesses/agent-bridge/src/session.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/session.ts
 import { randomUUID } from "node:crypto";
 import { EventEmitter as EventEmitter3 } from "node:events";
 
-// harnesses/agent-bridge/src/mcp-tunnel.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/mcp-tunnel.ts
 var DEFAULT_RPC_TIMEOUT_MS = 30000;
 
 class HyperCallMcpClient {
@@ -1004,7 +1251,7 @@ class HyperCallMcpClient {
   }
 }
 
-// harnesses/agent-bridge/src/session.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/session.ts
 class HyperCallSession extends EventEmitter3 {
   link;
   mcp;
@@ -1220,17 +1467,176 @@ class HyperCallSession extends EventEmitter3 {
   }
 }
 
-// harnesses/agent-bridge/src/mcp-server.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/mcp-server.ts
+function detectVendorFromIdentity(identity) {
+  const hay = `${identity.name} ${identity.title ?? ""} ${identity.program ?? ""}`.toLowerCase();
+  if (hay.includes("claude") || hay.includes("anthropic"))
+    return "claude";
+  if (hay.includes("codex") || hay.includes("openai") || hay.includes("chatgpt"))
+    return "openai";
+  if (hay.includes("gemini") || hay.includes("antigravity") || hay.includes("google")) {
+    return "gemini";
+  }
+  return "unknown";
+}
+function isDirectLinkInput(raw) {
+  const trimmed = raw.trim();
+  return trimmed.startsWith("hyper_link_v1.") || trimmed.startsWith("hyper-agent://") || trimmed.startsWith("ws://") || trimmed.startsWith("wss://") || trimmed.startsWith("http://") || trimmed.startsWith("https://") || trimmed.includes("HYPER_AGENT_LINK") || trimmed.includes("hyper_link_v1.") || trimmed.includes("wss://");
+}
+function inferCodexHome(cwdHint) {
+  if (process.env.CODEX_HOME?.trim()) {
+    return process.env.CODEX_HOME.trim();
+  }
+  const probe = resolve(cwdHint || process.cwd());
+  const marker = `${join3("plugins", "cache")}`;
+  const idx = probe.indexOf(marker);
+  if (idx > 0) {
+    return probe.slice(0, idx).replace(/[/\\]+$/, "");
+  }
+  return join3(homedir2(), ".codex");
+}
+function isPluginCachePath(pathStr) {
+  const normalized = pathStr.replaceAll("\\", "/");
+  return normalized.includes("/plugins/cache/");
+}
+function readFirstLine(filePath) {
+  let fd = null;
+  try {
+    fd = openSync(filePath, "r");
+    const buf = Buffer.alloc(4096);
+    const bytes = readSync(fd, buf, 0, buf.length, 0);
+    const chunk = buf.toString("utf8", 0, bytes);
+    const nl = chunk.indexOf(`
+`);
+    return (nl >= 0 ? chunk.slice(0, nl) : chunk).trim();
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+function findLatestCodexRollout(codexHome, preferredCwd) {
+  const sessionsRoot = join3(codexHome, "sessions");
+  const candidates = [];
+  const collect = (dir, depth) => {
+    if (depth > 4)
+      return;
+    let entries;
+    try {
+      entries = readdirSync(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      const full = join3(dir, entry.name);
+      if (entry.isDirectory()) {
+        collect(full, depth + 1);
+      } else if (entry.isFile() && entry.name.startsWith("rollout-") && entry.name.endsWith(".jsonl")) {
+        try {
+          candidates.push({ path: full, mtimeMs: statSync(full).mtimeMs });
+        } catch {}
+      }
+    }
+  };
+  collect(sessionsRoot, 0);
+  if (candidates.length === 0)
+    return null;
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  let latestAny = null;
+  const limit = Math.min(candidates.length, 15);
+  for (let i = 0;i < limit; i++) {
+    const line = readFirstLine(candidates[i].path);
+    if (!line)
+      continue;
+    try {
+      const parsed = JSON.parse(line);
+      const id = parsed.payload?.id ?? parsed.payload?.session_id;
+      const rolloutCwd = parsed.payload?.cwd;
+      if (typeof id !== "string" || !id)
+        continue;
+      const found = {
+        threadId: id,
+        ...typeof rolloutCwd === "string" && rolloutCwd ? { cwd: rolloutCwd } : {},
+        codexHome
+      };
+      if (!latestAny)
+        latestAny = found;
+      if (preferredCwd && rolloutCwd && resolve(rolloutCwd) === resolve(preferredCwd)) {
+        return found;
+      }
+    } catch {}
+  }
+  return latestAny;
+}
+function resolveActiveCodexSession(cwd, codexHomeHint) {
+  const codexHome = codexHomeHint ?? inferCodexHome(cwd);
+  const effectiveCwd = cwd && !isPluginCachePath(cwd) ? cwd : undefined;
+  if (process.env.CODEX_THREAD_ID?.trim()) {
+    return {
+      threadId: process.env.CODEX_THREAD_ID.trim(),
+      ...effectiveCwd ? { cwd: effectiveCwd } : {},
+      codexHome
+    };
+  }
+  const statePath = process.env.HYPER_CODEX_THREAD_FILE?.trim() || join3(homedir2(), ".hyper", "codex-threads.json");
+  try {
+    const raw = JSON.parse(readFileSync2(statePath, "utf8"));
+    if (effectiveCwd && raw.byCwd && typeof raw.byCwd[effectiveCwd] === "string" && raw.byCwd[effectiveCwd]) {
+      return { threadId: raw.byCwd[effectiveCwd], cwd: effectiveCwd, codexHome };
+    }
+    if (typeof raw.latest === "string" && raw.latest) {
+      return {
+        threadId: raw.latest,
+        ...typeof raw.latestCwd === "string" && raw.latestCwd ? { cwd: raw.latestCwd } : effectiveCwd ? { cwd: effectiveCwd } : {},
+        codexHome
+      };
+    }
+  } catch {}
+  return findLatestCodexRollout(codexHome, effectiveCwd);
+}
 var BUILTIN_TOOLS = [
   {
+    name: "hyper_call_login",
+    description: "Sign in to your Hyper account once (RFC 8628 device flow) so you can join any active call with zero arguments via `hyper_call_join` and 1-click in-call approval.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        api_url: {
+          type: "string",
+          description: "Optional Hyper API origin (defaults to https://api.hyper.video or HYPER_API_URL)."
+        },
+        auth_url: {
+          type: "string",
+          description: "Optional Hyper Auth API origin (auto-discovered from api_url by default)."
+        },
+        wait: {
+          type: "boolean",
+          description: "If true, block until browser approval finishes; if false (default), return the verification URL immediately and keep polling in the background."
+        }
+      }
+    }
+  },
+  {
     name: "hyper_call_join",
-    description: "Connect this coding-agent session to a live Hyper video call using a pairing code (`hyper_link_v1...`), `hyper-agent://join?...` URI, or CLI snippet copied from the meeting's 'Connect local agent' dialog.",
+    description: "Connect this coding-agent session to a live Hyper video call. Call with NO arguments (if signed in via `hyper_call_login` / `hyper-agent login`) to pop a 1-click Approve prompt inside your active call, or pass a one-time pairing code (`hyper_link_v1...`) / meeting code.",
     inputSchema: {
       type: "object",
       properties: {
         link: {
           type: "string",
-          description: "Pairing code (`hyper_link_v1...`), `hyper-agent://join?...` URL, or link snippet from Hyper's 'Connect local agent' dialog."
+          description: "Optional. Omit when signed in to auto-find your active Hyper call (1-click approve), pass a meeting code (e.g. `xsyp-vjaq-ehba`), or paste a one-time `hyper_link_v1...` pairing code."
+        },
+        meeting_code: {
+          type: "string",
+          description: "Optional meeting short code when signed in and present in multiple calls."
+        },
+        api_url: {
+          type: "string",
+          description: "Optional Hyper API origin override."
         },
         token: {
           type: "string",
@@ -1245,8 +1651,7 @@ var BUILTIN_TOOLS = [
           enum: ["ask", "all", "reject"],
           description: "Optional tool permission policy announced to the call."
         }
-      },
-      required: ["link"]
+      }
     }
   },
   {
@@ -1360,6 +1765,9 @@ class HyperMcpServer {
   unconsumedTurnIds = [];
   waiters = [];
   rl = null;
+  pendingLogin = null;
+  activeJoinCwd;
+  pinnedCodexSession = null;
   constructor(options) {
     this.options = options;
     this.input = options.input ?? process.stdin;
@@ -1404,11 +1812,18 @@ class HyperMcpServer {
       readyResolve = resolve;
       readyReject = reject;
     });
+    if (this.options.mode === "codex-queue") {
+      this.pinnedCodexSession = resolveActiveCodexSession(args.cwd ?? this.options.defaultCwd);
+      const rawCwd = args.cwd ?? this.options.defaultCwd ?? process.cwd();
+      this.activeJoinCwd = this.pinnedCodexSession?.cwd ?? (isPluginCachePath(rawCwd) ? undefined : rawCwd);
+    } else {
+      this.activeJoinCwd = args.cwd ?? this.options.defaultCwd ?? process.cwd();
+    }
     const session = await HyperCallSession.connect({
       link: args.link,
       envToken: args.token ?? process.env.HYPER_AGENT_LINK_TOKEN,
       identity: this.options.identity,
-      cwd: args.cwd ?? this.options.defaultCwd ?? process.cwd(),
+      cwd: this.activeJoinCwd,
       approve: args.approve ?? this.options.defaultApprove ?? "ask",
       onReady: (info) => {
         this.remoteTools = info.tools.filter((t) => !BUILTIN_TOOL_NAMES.has(t.name));
@@ -1488,7 +1903,40 @@ class HyperMcpServer {
             type: "prompt"
           }
         });
+      } else if (this.options.mode === "codex-queue") {
+        this.queueIntoCodexThread(turnId, context.prompt);
       }
+    });
+  }
+  queueIntoCodexThread(turnId, prompt) {
+    const resolved = this.pinnedCodexSession ?? resolveActiveCodexSession(this.activeJoinCwd);
+    if (!resolved) {
+      this.log(`No active Codex thread ID found for turn ${turnId}; call hyper_call_wait_for_request or ensure Codex session rollouts exist.`);
+      return;
+    }
+    const message = [
+      `[Hyper Call Voice Request — turn_id: ${turnId}]`,
+      prompt,
+      "",
+      `Handle this request and ALWAYS finish by calling the MCP tool \`hyper_call_reply\` with turn_id="${turnId}" and a concise plain-text answer.`
+    ].join(`
+`);
+    const codexBin = process.env.HYPER_CODEX_BIN?.trim() || "codex";
+    const childEnv = {
+      ...process.env,
+      ...resolved.codexHome ? { CODEX_HOME: resolved.codexHome } : {}
+    };
+    const child = spawn2(codexBin, ["queue", "--thread", resolved.threadId, "--message", message, "--resume"], {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: childEnv
+    });
+    child.stderr.on("data", (chunk) => {
+      const text = chunk.toString("utf8").trim();
+      if (text)
+        this.log(`[codex queue] ${text}`);
+    });
+    child.on("error", (err) => {
+      this.log(`[codex queue] failed to spawn ${codexBin}: ${err.message}`);
     });
   }
   cleanupSession(reason, disconnect = true) {
@@ -1526,7 +1974,7 @@ class HyperMcpServer {
     if (this.options.mode === "claude-channel") {
       return [
         "Hyper Call Channel is active.",
-        "To connect to a live meeting, call `hyper_call_join` with the pairing code (`hyper_link_v1...`) from the Hyper 'Connect local agent' dialog.",
+        "To connect to your live meeting, call `hyper_call_join` with NO arguments (if signed in via `/hyper:login` or `hyper-agent login`) for 1-click approval inside the call, or pass a one-time pairing code (`hyper_link_v1...`).",
         'Incoming spoken requests from call participants arrive as `<channel source="hyper" turn_id="...">` events.',
         "When a request arrives:",
         "1. Do the requested work locally and/or with the meeting's `hyper-call` tools (`post_chat`, open-canvas tools, etc.).",
@@ -1536,9 +1984,19 @@ class HyperMcpServer {
       ].join(`
 `);
     }
+    if (this.options.mode === "codex-queue") {
+      return [
+        "Hyper Call Codex Plugin is active.",
+        "To connect to your live Hyper meeting, call `hyper_call_join` with NO arguments (if signed in via `hyper_call_login` or `hyper-agent login`) for 1-click in-call approval, or pass a `hyper_link_v1...` pairing code.",
+        "Incoming spoken requests from call participants are queued directly into your active Codex thread with a `turn_id`.",
+        "When a Hyper call request arrives, do the work, optionally call `hyper_call_report_tool` for live tile progress, and ALWAYS finish by calling `hyper_call_reply` with the `turn_id` and a concise plain-text `answer`.",
+        "When done with the call, call `hyper_call_leave`."
+      ].join(`
+`);
+    }
     return [
       "Hyper Call MCP bridge.",
-      "Call `hyper_call_join` with a pairing code (`hyper_link_v1...`) to connect to a live Hyper call.",
+      "Call `hyper_call_join` with NO arguments (if signed in via `hyper_call_login` / `hyper-agent login`) for 1-click approval in your active call, or pass a pairing code (`hyper_link_v1...`).",
       "Call `hyper_call_wait_for_request` to receive spoken requests from participants, use `hyper_call_report_tool` for live progress and `hyper_call_tool` (or the proxied meeting tools) for meeting actions like `post_chat` or open-canvas edits, and finish each request with `hyper_call_reply`."
     ].join(`
 `);
@@ -1613,15 +2071,86 @@ class HyperMcpServer {
   }
   async dispatchTool(name, args) {
     switch (name) {
+      case "hyper_call_login": {
+        const apiUrl = typeof args.api_url === "string" ? args.api_url : undefined;
+        const authUrl = typeof args.auth_url === "string" ? args.auth_url : undefined;
+        const wait = args.wait === true;
+        const start = await startDeviceLogin({ apiUrl, authUrl });
+        const pending = {
+          start,
+          completed: false,
+          error: null,
+          promise: Promise.resolve()
+        };
+        pending.promise = pollDeviceLogin(start).then(() => {
+          pending.completed = true;
+        }).catch((err) => {
+          pending.error = err instanceof Error ? err.message : String(err);
+        });
+        this.pendingLogin = pending;
+        if (wait) {
+          await pending.promise;
+          if (pending.error) {
+            throw new Error(pending.error);
+          }
+          return {
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  signedIn: true,
+                  apiUrl: start.apiUrl,
+                  message: "Signed in to Hyper. You can now call `hyper_call_join` with no arguments."
+                }, null, 2)
+              }
+            ]
+          };
+        }
+        return {
+          content: [
+            {
+              type: "text",
+              text: JSON.stringify({
+                signedIn: false,
+                userCode: start.userCode,
+                verificationUrl: start.verificationUriComplete,
+                expiresInSeconds: start.expiresInSeconds,
+                message: `Open ${start.verificationUriComplete} in your browser and approve code ${start.userCode}. Once approved, call \`hyper_call_join\` with no arguments.`
+              }, null, 2)
+            }
+          ]
+        };
+      }
       case "hyper_call_join": {
-        const link = typeof args.link === "string" ? args.link : "";
-        if (!link.trim()) {
-          throw new Error("`link` is required (paste the pairing code from Hyper's 'Connect local agent' dialog).");
+        const rawLink = typeof args.link === "string" ? args.link.trim() : "";
+        let resolvedLink = rawLink;
+        let resolvedToken = typeof args.token === "string" ? args.token : undefined;
+        let meetingName;
+        const codexSession = this.options.mode === "codex-queue" ? resolveActiveCodexSession(typeof args.cwd === "string" ? args.cwd : this.options.defaultCwd) : null;
+        if (codexSession) {
+          this.pinnedCodexSession = codexSession;
+        }
+        const explicitCwd = typeof args.cwd === "string" ? args.cwd : undefined;
+        const candidateCwd = explicitCwd ?? codexSession?.cwd ?? this.options.defaultCwd ?? process.cwd();
+        const effectiveCwd = isPluginCachePath(candidateCwd) ? undefined : candidateCwd;
+        if (!rawLink || !isDirectLinkInput(rawLink)) {
+          const meetingCode = typeof args.meeting_code === "string" && args.meeting_code.trim() ? args.meeting_code.trim() : rawLink || undefined;
+          const approved = await requestZeroArgCallJoin({
+            agentName: this.options.identity.title ?? this.options.identity.name,
+            vendor: detectVendorFromIdentity(this.options.identity),
+            cwd: effectiveCwd,
+            meetingCode,
+            apiUrl: typeof args.api_url === "string" ? args.api_url : undefined,
+            onStatus: (msg) => this.log(msg)
+          });
+          resolvedLink = approved.url;
+          resolvedToken = approved.token;
+          meetingName = approved.meetingName;
         }
         const info = await this.joinCall({
-          link,
-          token: typeof args.token === "string" ? args.token : undefined,
-          cwd: typeof args.cwd === "string" ? args.cwd : undefined,
+          link: resolvedLink,
+          token: resolvedToken,
+          cwd: effectiveCwd,
           approve: args.approve === "ask" || args.approve === "all" || args.approve === "reject" ? args.approve : undefined
         });
         return {
@@ -1630,6 +2159,7 @@ class HyperMcpServer {
               type: "text",
               text: JSON.stringify({
                 connected: true,
+                ...meetingName ? { meetingName } : {},
                 sessionId: info.sessionId,
                 meetingTools: info.meetingTools,
                 systemInstructions: info.systemInstructions
@@ -1639,6 +2169,7 @@ class HyperMcpServer {
         };
       }
       case "hyper_call_status": {
+        const storedAuth = loadStoredAuth();
         const pending = [...this.pendingTurns.values()].map((t) => ({
           turn_id: t.turnId,
           received_at: t.receivedAt,
@@ -1650,6 +2181,11 @@ class HyperMcpServer {
               type: "text",
               text: JSON.stringify({
                 connected: this.session !== null && this.session.phase !== "closed",
+                signedIn: storedAuth !== null && storedAuth.expiresAtMs > Date.now(),
+                pendingLogin: this.pendingLogin && !this.pendingLogin.completed && !this.pendingLogin.error ? {
+                  userCode: this.pendingLogin.start.userCode,
+                  verificationUrl: this.pendingLogin.start.verificationUriComplete
+                } : null,
                 phase: this.session?.phase ?? "closed",
                 sessionId: this.session?.currentSessionId ?? null,
                 pendingTurns: pending,
@@ -1811,13 +2347,15 @@ class HyperMcpServer {
   }
 }
 
-// harnesses/agent-bridge/src/cli.ts
+// hyper-plugins-harness-plugins/harnesses/agent-bridge/src/cli.ts
 function usage() {
   return [
     "hyper-agent — connect coding-agent harnesses to live Hyper video calls",
     "",
     "Usage:",
+    "  hyper-agent login          [--api <url>] [--auth <url>]",
     "  hyper-agent claude-channel [--approve ask|all|reject] [--cwd <dir>] [--name <name>] [--title <title>]",
+    "  hyper-agent codex-plugin   [--approve ask|all|reject] [--cwd <dir>] [--name <name>] [--title <title>]",
     "  hyper-agent mcp-server     [--approve ask|all|reject] [--cwd <dir>] [--name <name>] [--title <title>]",
     "  hyper-agent connect        [--approve ask|all|reject] [--cwd <dir>] [--agent <name>] <pairing-code|url> [token] -- <acp-cmd...>",
     "  hyper-agent mcp            --socket <path>",
@@ -1836,6 +2374,33 @@ async function main(argv) {
   const [sub, ...rest] = argv;
   if (!sub || sub === "-h" || sub === "--help") {
     process.stderr.write(`${usage()}
+`);
+    return 0;
+  }
+  if (sub === "login") {
+    let apiUrl;
+    let authUrl;
+    for (let i = 0;i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--api")
+        apiUrl = rest[++i];
+      else if (arg?.startsWith("--api="))
+        apiUrl = arg.slice("--api=".length);
+      else if (arg === "--auth")
+        authUrl = rest[++i];
+      else if (arg?.startsWith("--auth="))
+        authUrl = arg.slice("--auth=".length);
+    }
+    const start = await startDeviceLogin({ apiUrl, authUrl });
+    process.stderr.write(`
+Sign in to Hyper:
+  Open: ${start.verificationUriComplete}
+  Code: ${start.userCode}
+
+Waiting for browser approval...
+`);
+    const stored = await pollDeviceLogin(start);
+    process.stderr.write(`Signed in to ${stored.apiUrl}! You can now join calls with zero arguments (/hyper:join).
 `);
     return 0;
   }
@@ -1860,12 +2425,12 @@ async function main(argv) {
     }
     return await runMcpSocketProxy(socketPath);
   }
-  if (sub === "claude-channel" || sub === "mcp-server") {
+  if (sub === "claude-channel" || sub === "codex-plugin" || sub === "mcp-server") {
     let approve = "ask";
     let cwd = process.cwd();
-    let name = sub === "claude-channel" ? "claude-code" : "hyper-mcp-agent";
-    let title = sub === "claude-channel" ? "Claude Code" : "Hyper Agent";
-    let program = sub === "claude-channel" ? "claude" : "agent";
+    let name = sub === "claude-channel" ? "claude-code" : sub === "codex-plugin" ? "codex" : "hyper-mcp-agent";
+    let title = sub === "claude-channel" ? "Claude Code" : sub === "codex-plugin" ? "Codex" : "Hyper Agent";
+    let program = sub === "claude-channel" ? "claude" : sub === "codex-plugin" ? "codex" : "agent";
     for (let i = 0;i < rest.length; i++) {
       const arg = rest[i];
       if (arg === "--approve")
@@ -1880,7 +2445,7 @@ async function main(argv) {
         program = rest[++i] ?? program;
     }
     const server = new HyperMcpServer({
-      mode: sub === "claude-channel" ? "claude-channel" : "standard",
+      mode: sub === "claude-channel" ? "claude-channel" : sub === "codex-plugin" ? "codex-queue" : "standard",
       identity: {
         name,
         title,
@@ -1955,10 +2520,20 @@ async function main(argv) {
       else
         positional.push(arg);
     }
-    const linkPrimary = urlFlag ?? positional[0];
-    const linkToken = tokenFlag ?? (urlFlag ? positional[0] : positional[1]);
-    if (!linkPrimary || command.length === 0) {
-      throw new Error("Usage: hyper-agent connect [--approve ask|all|reject] [--cwd <dir>] [--url <url>] <pairing-code|url> [token] -- <acp-cmd...>");
+    let linkPrimary = urlFlag ?? positional[0];
+    let linkToken = tokenFlag ?? (urlFlag ? positional[0] : positional[1]);
+    if (command.length === 0) {
+      throw new Error("Usage: hyper-agent connect [--approve ask|all|reject] [--cwd <dir>] [--url <url>] [pairing-code|url] [token] -- <acp-cmd...>");
+    }
+    if (!linkPrimary) {
+      const approved = await requestZeroArgCallJoin({
+        agentName: agentName ?? command[0] ?? "Local agent",
+        cwd,
+        onStatus: (msg) => process.stderr.write(`[hyper-agent] ${msg}
+`)
+      });
+      linkPrimary = approved.url;
+      linkToken = approved.token;
     }
     const linkInput = linkToken ? `${linkPrimary} ${linkToken}` : linkPrimary;
     return await runAcpRelay({

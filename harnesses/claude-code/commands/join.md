@@ -1,14 +1,15 @@
 ---
-description: Join a live Hyper video call from this Claude Code session
-argument-hint: <pairing-code-or-link>
-allowed-tools: mcp__hyper__hyper_call_join, mcp__hyper__hyper_call_status
+description: Join your live Hyper video call from this Claude Code session (zero-arg with 1-click approval, or with a pairing code)
+argument-hint: [pairing-code-or-meeting-code]
+allowed-tools: mcp__hyper__hyper_call_join, mcp__hyper__hyper_call_login, mcp__hyper__hyper_call_status
 ---
 
-Connect this Claude Code session to the live Hyper video call using the `hyper_call_join` MCP tool with:
+Connect this Claude Code session to the user's live Hyper video call using the `hyper_call_join` MCP tool:
 
-- `link`: `$ARGUMENTS`
+- If `$ARGUMENTS` is empty, call `hyper_call_join({})` with NO arguments. This finds the user's active Hyper call and pops a 1-click **Approve** prompt inside their call.
+- If `$ARGUMENTS` is non-empty, call `hyper_call_join({ link: "$ARGUMENTS" })`.
 
-If `$ARGUMENTS` is empty, ask the user to paste the pairing code (`hyper_link_v1...`) or link snippet from Hyper's **More → Connect local agent** dialog.
+If `hyper_call_join` says the user is not signed in yet, either run `hyper_call_login({})` and give them the browser link + short code to approve once (or offer that they can paste a one-time `hyper_link_v1...` pairing code from Hyper's **More → Connect local agent** dialog).
 
 After `hyper_call_join` succeeds, concisely report:
 

@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const bridgeArgs = [
-  "mcp-server",
+  "codex-plugin",
   "--name",
   "codex",
   "--title",
@@ -25,6 +25,7 @@ const bridgeArgs = [
 
 const candidates = [
   resolve(here, "../vendor/agent-bridge-cli.mjs"),
+  resolve(here, "../lib/agent-bridge.mjs"),
   resolve(here, "../../agent-bridge/dist/cli.js"),
   resolve(here, "../node_modules/@hypervideo/agent-bridge/dist/cli.js"),
 ];

@@ -26,8 +26,24 @@ import {
   type AcpToolKind,
   type ApproveMode,
   HyperCallSession,
+  pollDeviceLogin,
   type PromptTurnContext,
+  requestZeroArgCallJoin,
+  startDeviceLogin,
 } from "@hypervideo/agent-bridge";
+
+function isDirectLinkInput(raw: string): boolean {
+  const trimmed = raw.trim();
+  return (
+    trimmed.startsWith("hyper_link_v1.") ||
+    trimmed.startsWith("hyper-agent://") ||
+    trimmed.startsWith("ws://") ||
+    trimmed.startsWith("wss://") ||
+    trimmed.includes("HYPER_AGENT_LINK") ||
+    trimmed.includes("hyper_link_v1.") ||
+    trimmed.includes("wss://")
+  );
+}
 
 /** Structural subset of `@opencode-ai/plugin`'s `PluginInput` so no runtime dep is required. */
 export interface OpenCodeSessionClient {
@@ -183,9 +199,38 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
       );
     };
 
+    const loginHyper = async (apiUrl?: string): Promise<string> => {
+      const start = await startDeviceLogin({ apiUrl });
+      void notify(
+        `Open ${start.verificationUriComplete} and approve code ${start.userCode}`,
+        "info",
+      );
+      void pollDeviceLogin(start)
+        .then((stored) => {
+          void notify(`Signed in to ${stored.apiUrl} — run /hyper join anytime`, "success");
+        })
+        .catch((err) => {
+          void notify(
+            `Hyper login failed: ${err instanceof Error ? err.message : String(err)}`,
+            "error",
+          );
+        });
+      return JSON.stringify({
+        signedIn: false,
+        userCode: start.userCode,
+        verificationUrl: start.verificationUriComplete,
+        message: `Open ${start.verificationUriComplete} in your browser and approve code ${start.userCode}. Once approved, run /hyper join with no arguments.`,
+      });
+    };
+
     const joinCall = async (
       linkInput: string,
-      opts: { readonly sessionID?: string; readonly approve?: ApproveMode } = {},
+      opts: {
+        readonly sessionID?: string;
+        readonly approve?: ApproveMode;
+        readonly apiUrl?: string;
+        readonly meetingCode?: string;
+      } = {},
     ): Promise<string> => {
       if (opts.sessionID) {
         activeOpenCodeSessionId = opts.sessionID;
@@ -195,6 +240,27 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         session = null;
       }
 
+      const trimmedLink = linkInput.trim();
+      let resolvedLink = trimmedLink;
+      let resolvedToken = process.env.HYPER_AGENT_LINK_TOKEN;
+      let meetingName: string | undefined;
+
+      if (!trimmedLink || !isDirectLinkInput(trimmedLink)) {
+        const approved = await requestZeroArgCallJoin({
+          agentName: pluginOptions.title ?? "OpenCode",
+          vendor: "unknown",
+          cwd,
+          meetingCode: opts.meetingCode ?? (trimmedLink || undefined),
+          apiUrl: opts.apiUrl,
+          onStatus: (msg) => {
+            void notify(msg, "info");
+          },
+        });
+        resolvedLink = approved.url;
+        resolvedToken = approved.token;
+        meetingName = approved.meetingName;
+      }
+
       let readyTools: string[] = [];
       let resolveReady!: () => void;
       const readyPromise = new Promise<void>((resolve) => {
@@ -202,8 +268,8 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
       });
 
       const nextSession = await HyperCallSession.connect({
-        link: linkInput,
-        envToken: process.env.HYPER_AGENT_LINK_TOKEN,
+        link: resolvedLink,
+        envToken: resolvedToken,
         identity: {
           name: "opencode",
           title: pluginOptions.title ?? "OpenCode",
@@ -294,6 +360,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
 
       return JSON.stringify({
         connected: true,
+        ...(meetingName ? { meetingName } : {}),
         phase: nextSession.phase,
         sessionId: nextSession.currentSessionId,
         openCodeSessionId: activeOpenCodeSessionId,
@@ -329,7 +396,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         if (!commands.hyper) {
           commands.hyper = {
             description:
-              "Connect or disconnect this OpenCode session from a live Hyper video call (/hyper join <code> | status | leave)",
+              "Connect or disconnect this OpenCode session from a live Hyper video call (/hyper join [code] | login [api-url] | status | leave)",
             template: "Handle the Hyper call command: $ARGUMENTS",
           };
           config.command = commands;
@@ -363,6 +430,15 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         const rawArgs = (input.arguments ?? "").trim();
         const [sub = "status", ...rest] = rawArgs.split(/\s+/);
         const tail = rest.join(" ").trim();
+
+        if (sub === "login") {
+          const result = await loginHyper(tail || undefined);
+          output.parts.splice(0, output.parts.length, {
+            type: "text",
+            text: `Hyper sign-in started. Present this verification URL and code clearly for the user without calling tools: ${result}`,
+          });
+          return;
+        }
 
         if (
           sub === "join" ||
@@ -420,13 +496,28 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
       },
 
       tool: {
+        hyper_call_login: {
+          description:
+            "Sign in to your Hyper account once (RFC 8628 device flow) so `/hyper join` works with zero arguments and 1-click in-call approval.",
+          args: {
+            api_url: {
+              type: "string",
+              description: "Optional Hyper API origin (defaults to https://api.hyper.video).",
+            },
+          },
+          execute: async (args) => {
+            const apiUrl = typeof args.api_url === "string" ? args.api_url : undefined;
+            return await loginHyper(apiUrl);
+          },
+        },
         hyper_call_join: {
           description:
-            "Join a live Hyper video call using a pairing code (`hyper_link_v1...`), `hyper-agent://join?...` URI, or link snippet.",
+            "Join your live Hyper video call. Call with NO arguments (if signed in) for 1-click approval inside the call, or pass a pairing code (`hyper_link_v1...`).",
           args: {
             link: {
               type: "string",
-              description: "Pairing code or link copied from Hyper's 'Connect local agent' dialog.",
+              description:
+                "Optional. Omit for zero-arg 1-click approval in your active call, or pass a pairing code from Hyper.",
             },
           },
           execute: async (args, context) => {

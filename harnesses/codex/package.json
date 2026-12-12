@@ -12,6 +12,8 @@
     "hyper-codex": "./dist/cli.js"
   },
   "files": [
+    ".codex-plugin",
+    ".mcp.json",
     "plugin.json",
     "mcp.json",
     "skills",

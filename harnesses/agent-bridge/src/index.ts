@@ -1,5 +1,6 @@
 export * from "./protocol.js";
 export * from "./pairing.js";
+export * from "./auth.js";
 export * from "./ws-client.js";
 export * from "./link.js";
 export * from "./mcp-tunnel.js";

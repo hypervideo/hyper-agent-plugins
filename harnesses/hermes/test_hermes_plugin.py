@@ -9,7 +9,10 @@ import json
 import os
 import struct
 import sys
+import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -19,7 +22,11 @@ import __init__ as hermes_plugin  # type: ignore[import-not-found]
 from bridge import (  # type: ignore[import-not-found]
     WS_MAGIC_GUID,
     encode_pairing_code,
+    load_stored_auth,
     parse_pairing_input,
+    poll_device_login,
+    request_zero_arg_call_join,
+    start_device_login,
 )
 
 
@@ -330,6 +337,103 @@ class TestHermesHyperPlugin(unittest.IsolatedAsyncioTestCase):
             await ctx.hooks["on_shutdown"]()
         finally:
             await gw.stop()
+
+    async def test_zero_arg_device_login_and_join_request(self) -> None:
+        state = {"token_polls": 0, "join_polls": 0}
+
+        class _Handler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def _send(self, code: int, body: Dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                base = f"http://127.0.0.1:{self.server.server_port}"  # type: ignore[attr-defined]
+                if self.path == "/.well-known/oauth-protected-resource/mcp":
+                    self._send(200, {"authorization_servers": [base], "resource": f"{base}/mcp"})
+                elif self.path == "/v1/agent/join-requests/sess-py.req-1":
+                    state["join_polls"] += 1
+                    if state["join_polls"] == 1:
+                        self._send(200, {"status": "pending"})
+                    else:
+                        self._send(
+                            200,
+                            {
+                                "status": "approved",
+                                "url": "wss://worker.example.com/v1/plugins/agent/py/link",
+                                "token": "py-gw-tok",
+                            },
+                        )
+                else:
+                    self._send(404, {})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                base = f"http://127.0.0.1:{self.server.server_port}"  # type: ignore[attr-defined]
+                if self.path == "/v1/auth/mcp/register":
+                    self._send(201, {"client_id": "hyper_oauth_py"})
+                elif self.path == "/v1/auth/mcp/device/code":
+                    self._send(
+                        200,
+                        {
+                            "device_code": "py_dev",
+                            "user_code": "HERM-1234",
+                            "verification_uri": f"{base}/oauth/mcp/device",
+                            "verification_uri_complete": f"{base}/oauth/mcp/device?user_code=HERM-1234",
+                            "interval": 1,
+                            "expires_in": 300,
+                        },
+                    )
+                elif self.path == "/v1/auth/mcp/token":
+                    state["token_polls"] += 1
+                    if state["token_polls"] == 1:
+                        self._send(400, {"error": "authorization_pending"})
+                    else:
+                        self._send(200, {"access_token": "py_access_tok", "expires_in": 3600})
+                elif self.path == "/v1/agent/join-requests":
+                    self._send(
+                        201,
+                        {
+                            "requestId": "sess-py.req-1",
+                            "meetingName": "Standup",
+                            "meetingCode": "aaaa-bbbb-cccc",
+                            "expiresAtMs": 9_999_999_999_999,
+                        },
+                    )
+                else:
+                    self._send(404, {})
+
+        srv = HTTPServer(("127.0.0.1", 0), _Handler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                auth_path = os.path.join(tmp, "auth.json")
+                start = await start_device_login(api_url=base, auth_path=auth_path)
+                self.assertEqual(start["userCode"], "HERM-1234")
+                stored = await poll_device_login(start, auth_path=auth_path)
+                self.assertEqual(stored["accessToken"], "py_access_tok")
+                self.assertEqual((load_stored_auth(auth_path) or {}).get("accessToken"), "py_access_tok")
+
+                approved = await request_zero_arg_call_join(
+                    agent_name="Hermes",
+                    cwd="/repo/py",
+                    auth_path=auth_path,
+                )
+                self.assertEqual(approved["url"], "wss://worker.example.com/v1/plugins/agent/py/link")
+                self.assertEqual(approved["token"], "py-gw-tok")
+                self.assertEqual(approved["meetingName"], "Standup")
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

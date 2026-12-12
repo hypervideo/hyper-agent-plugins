@@ -2,11 +2,11 @@
 
 Connect your coding agent directly into a live **Hyper** video call through its native plugin interface — **no npm auth, no GitHub token, and no platform-specific Rust binary required**.
 
-Every release bundle is **100% self-contained** (zero third-party runtime dependencies; `@hypervideo/agent-bridge` is pre-bundled inside every package) and speaks the Hyper gateway WebSocket link protocol (`wss://.../link`).
+Every release bundle is **100% self-contained** (zero third-party runtime dependencies; `@hypervideo/agent-bridge` is pre-bundled inside every package) and supports both **zero-arg join with 1-click in-call approval** (sign in once via RFC 8628 device flow) and **one-time `hyper_link_v1...` pairing codes**.
 
 ---
 
-## Quick Install (Zero Auth)
+## Quick Install (All 6 Harnesses — Tier 1 Native)
 
 ### 1. Claude Code (Native Marketplace)
 
@@ -16,19 +16,16 @@ claude plugin install hyper@hypervideo-plugins
 claude --channels plugin:hyper@hypervideo-plugins
 ```
 
-Then inside Claude Code: `/hyper:join <pairing-code-or-connect-command>`.
+Sign in once with `/hyper:login`, then join any active call with `/hyper:join` (1-click Approve inside Hyper) — or paste `/hyper:join <pairing-code>`.
 
-### 2. Pi Coding Agent
+### 2. OpenAI Codex CLI (Native Marketplace)
 
 ```bash
-# Either directly via git:
-pi install git:github.com/hypervideo/hyper-agent-plugins
-
-# Or from the latest self-contained release tarball:
-pi install https://github.com/hypervideo/hyper-agent-plugins/releases/latest/download/hypervideo-pi-hyper.tgz
+codex plugin marketplace add hypervideo/hyper-agent-plugins
+codex plugin add hyper@hypervideo-plugins
 ```
 
-Then inside Pi: `/hyper join <pairing-code-or-connect-command>`.
+Inside any Codex session, ask `"Sign in to Hyper"` once, then `"Join my Hyper call"` (1-click Approve inside Hyper) — or paste a one-time pairing code. Spoken requests are queued directly onto your active Codex thread via `codex queue --thread <id> --resume`.
 
 ### 3. OpenCode
 
@@ -36,54 +33,41 @@ Then inside Pi: `/hyper join <pairing-code-or-connect-command>`.
 npm install https://github.com/hypervideo/hyper-agent-plugins/releases/latest/download/hypervideo-opencode-plugin.tgz
 ```
 
-Then add `"@hypervideo/opencode-plugin"` to `"plugin"` in `opencode.json`, and run `/hyper join <pairing-code-or-connect-command>`.
+Add `"@hypervideo/opencode-plugin"` to `"plugin"` in `opencode.json`. Sign in once with `/hyper login`, then run `/hyper join` (or `/hyper join <pairing-code>`).
 
-### 4. Antigravity (`agy`)
+### 4. Pi Coding Agent
+
+```bash
+pi install git:github.com/hypervideo/hyper-agent-plugins
+```
+
+Sign in once with `/hyper login`, then run `/hyper join` (or `/hyper join <pairing-code>`).
+
+### 5. Antigravity (`agy`)
 
 ```bash
 mkdir -p ~/.gemini/antigravity/plugins/hyper && \
   curl -fsSL https://github.com/hypervideo/hyper-agent-plugins/releases/latest/download/hyper-antigravity-plugin.tar.gz | tar -xz -C ~/.gemini/antigravity/plugins/hyper
 ```
 
-### 5. Hermes Agent (Pure Python stdlib)
+Ask Antigravity to `"Sign in to Hyper"` once, then `"Join my Hyper call"` (or paste a pairing code).
+
+### 6. Hermes Agent (Pure Python stdlib)
 
 ```bash
 mkdir -p ~/.hermes/plugins/hyper && \
   curl -fsSL https://github.com/hypervideo/hyper-agent-plugins/releases/latest/download/hyper-hermes-plugin.tar.gz | tar -xz -C ~/.hermes/plugins/hyper
 ```
 
-### 6. OpenAI Codex CLI
-
-```bash
-npm install -g https://github.com/hypervideo/hyper-agent-plugins/releases/latest/download/hypervideo-codex-plugin.tgz
-hyper-codex connect <pairing-code-or-connect-command>
-```
-
-*(Optional Codex plugin bundle: `mkdir -p ~/.codex/plugins/hyper && curl -fsSL https://github.com/hypervideo/hyper-agent-plugins/releases/latest/download/hyper-codex-plugin.tar.gz | tar -xz -C ~/.codex/plugins/hyper`)*
+Call `hyper_call_login()` once, then `hyper_call_join()` (or pass `link="<pairing-code>"`).
 
 ### Standalone `hyper-agent` CLI (any ACP agent)
 
 ```bash
 npm install -g https://github.com/hypervideo/hyper-agent-plugins/releases/latest/download/hypervideo-agent-bridge.tgz
-hyper-agent connect <pairing-code> -- <your-acp-command>
+hyper-agent login
+hyper-agent connect -- <your-acp-command>
 ```
-
-### One-line helper (any harness)
-
-```bash
-curl -fsSL https://raw.githubusercontent.com/hypervideo/hyper-agent-plugins/main/install.sh | bash -s -- <claude-code|opencode|pi|antigravity|hermes|codex|cli>
-```
-
----
-
-## Accepted Pairing Inputs
-
-Every plugin accepts any format copied from Hyper's **More → Connect local agent** dialog:
-
-1. **Compact pairing code**: `hyper_link_v1.<base64url({ u, t })>`
-2. **Deep-link URI**: `hyper-agent://join?url=...&token=...`
-3. **CLI snippet**: `HYPER_AGENT_LINK_TOKEN='...' hyper-agent connect --url 'wss://...' -- ...`
-4. **Bare WebSocket URL + token**: `wss://.../link <token>` (or `HYPER_AGENT_LINK_TOKEN` env var)
 
 ## License
 

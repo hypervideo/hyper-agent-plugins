@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "hyper": {
+      "command": "node",
+      "args": ["./scripts/codex-mcp-server.mjs"],
+      "cwd": "."
+    }
+  }
+}

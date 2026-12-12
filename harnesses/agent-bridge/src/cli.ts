@@ -11,6 +11,7 @@
  */
 
 import { runAcpRelay, runMcpSocketProxy } from "./acp-relay.js";
+import { pollDeviceLogin, requestZeroArgCallJoin, startDeviceLogin } from "./auth.js";
 import { HyperMcpServer } from "./mcp-server.js";
 import { encodePairingCode } from "./pairing.js";
 import type { ApproveMode } from "./protocol.js";
@@ -20,7 +21,9 @@ function usage(): string {
     "hyper-agent — connect coding-agent harnesses to live Hyper video calls",
     "",
     "Usage:",
+    "  hyper-agent login          [--api <url>] [--auth <url>]",
     "  hyper-agent claude-channel [--approve ask|all|reject] [--cwd <dir>] [--name <name>] [--title <title>]",
+    "  hyper-agent codex-plugin   [--approve ask|all|reject] [--cwd <dir>] [--name <name>] [--title <title>]",
     "  hyper-agent mcp-server     [--approve ask|all|reject] [--cwd <dir>] [--name <name>] [--title <title>]",
     "  hyper-agent connect        [--approve ask|all|reject] [--cwd <dir>] [--agent <name>] <pairing-code|url> [token] -- <acp-cmd...>",
     "  hyper-agent mcp            --socket <path>",
@@ -38,6 +41,27 @@ async function main(argv: readonly string[]): Promise<number> {
   const [sub, ...rest] = argv;
   if (!sub || sub === "-h" || sub === "--help") {
     process.stderr.write(`${usage()}\n`);
+    return 0;
+  }
+
+  if (sub === "login") {
+    let apiUrl: string | undefined;
+    let authUrl: string | undefined;
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === "--api") apiUrl = rest[++i];
+      else if (arg?.startsWith("--api=")) apiUrl = arg.slice("--api=".length);
+      else if (arg === "--auth") authUrl = rest[++i];
+      else if (arg?.startsWith("--auth=")) authUrl = arg.slice("--auth=".length);
+    }
+    const start = await startDeviceLogin({ apiUrl, authUrl });
+    process.stderr.write(
+      `\nSign in to Hyper:\n  Open: ${start.verificationUriComplete}\n  Code: ${start.userCode}\n\nWaiting for browser approval...\n`,
+    );
+    const stored = await pollDeviceLogin(start);
+    process.stderr.write(
+      `Signed in to ${stored.apiUrl}! You can now join calls with zero arguments (/hyper:join).\n`,
+    );
     return 0;
   }
 
@@ -63,12 +87,27 @@ async function main(argv: readonly string[]): Promise<number> {
     return await runMcpSocketProxy(socketPath);
   }
 
-  if (sub === "claude-channel" || sub === "mcp-server") {
+  if (sub === "claude-channel" || sub === "codex-plugin" || sub === "mcp-server") {
     let approve: ApproveMode = "ask";
     let cwd = process.cwd();
-    let name = sub === "claude-channel" ? "claude-code" : "hyper-mcp-agent";
-    let title = sub === "claude-channel" ? "Claude Code" : "Hyper Agent";
-    let program = sub === "claude-channel" ? "claude" : "agent";
+    let name =
+      sub === "claude-channel"
+        ? "claude-code"
+        : sub === "codex-plugin"
+          ? "codex"
+          : "hyper-mcp-agent";
+    let title =
+      sub === "claude-channel"
+        ? "Claude Code"
+        : sub === "codex-plugin"
+          ? "Codex"
+          : "Hyper Agent";
+    let program =
+      sub === "claude-channel"
+        ? "claude"
+        : sub === "codex-plugin"
+          ? "codex"
+          : "agent";
 
     for (let i = 0; i < rest.length; i++) {
       const arg = rest[i];
@@ -80,7 +119,12 @@ async function main(argv: readonly string[]): Promise<number> {
     }
 
     const server = new HyperMcpServer({
-      mode: sub === "claude-channel" ? "claude-channel" : "standard",
+      mode:
+        sub === "claude-channel"
+          ? "claude-channel"
+          : sub === "codex-plugin"
+            ? "codex-queue"
+            : "standard",
       identity: {
         name,
         title,
@@ -151,13 +195,23 @@ async function main(argv: readonly string[]): Promise<number> {
       else positional.push(arg);
     }
 
-    const linkPrimary = urlFlag ?? positional[0];
-    const linkToken = tokenFlag ?? (urlFlag ? positional[0] : positional[1]);
+    let linkPrimary = urlFlag ?? positional[0];
+    let linkToken = tokenFlag ?? (urlFlag ? positional[0] : positional[1]);
 
-    if (!linkPrimary || command.length === 0) {
+    if (command.length === 0) {
       throw new Error(
-        "Usage: hyper-agent connect [--approve ask|all|reject] [--cwd <dir>] [--url <url>] <pairing-code|url> [token] -- <acp-cmd...>",
+        "Usage: hyper-agent connect [--approve ask|all|reject] [--cwd <dir>] [--url <url>] [pairing-code|url] [token] -- <acp-cmd...>",
       );
+    }
+
+    if (!linkPrimary) {
+      const approved = await requestZeroArgCallJoin({
+        agentName: agentName ?? command[0] ?? "Local agent",
+        cwd,
+        onStatus: (msg) => process.stderr.write(`[hyper-agent] ${msg}\n`),
+      });
+      linkPrimary = approved.url;
+      linkToken = approved.token;
     }
 
     const linkInput = linkToken ? `${linkPrimary} ${linkToken}` : linkPrimary;

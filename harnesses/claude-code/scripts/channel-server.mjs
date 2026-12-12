@@ -27,6 +27,7 @@ const bridgeArgs = [
 
 const candidates = [
   resolve(here, "../vendor/agent-bridge-cli.mjs"),
+  resolve(here, "../lib/agent-bridge.mjs"),
   resolve(here, "../../agent-bridge/dist/cli.js"),
   resolve(here, "../node_modules/@hypervideo/agent-bridge/dist/cli.js"),
 ];

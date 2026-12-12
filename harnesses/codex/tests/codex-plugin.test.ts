@@ -64,26 +64,38 @@ describe("OpenAI Codex CLI Hyper plugin", () => {
     }
   });
 
-  it("ships valid plugin.json, mcp.json, and skills/hyper-call/SKILL.md", () => {
-    const manifest = JSON.parse(readFileSync(resolve(PLUGIN_ROOT, "plugin.json"), "utf8")) as {
+  it("ships valid native Codex plugin manifest (.codex-plugin/plugin.json), .mcp.json, marketplace.json, and skills", () => {
+    const codexManifest = JSON.parse(
+      readFileSync(resolve(PLUGIN_ROOT, ".codex-plugin/plugin.json"), "utf8"),
+    ) as {
       name: string;
       mcpServers: string;
       skills: string;
     };
-    assert.equal(manifest.name, "hyper");
-    assert.equal(manifest.mcpServers, "./mcp.json");
-    assert.equal(manifest.skills, "./skills");
+    assert.equal(codexManifest.name, "hyper");
+    assert.equal(codexManifest.mcpServers, "./.mcp.json");
+    assert.equal(codexManifest.skills, "./skills/");
 
-    const mcp = JSON.parse(readFileSync(resolve(PLUGIN_ROOT, "mcp.json"), "utf8")) as {
-      mcpServers: Record<string, { command: string; args: string[] }>;
+    const dotMcp = JSON.parse(readFileSync(resolve(PLUGIN_ROOT, ".mcp.json"), "utf8")) as {
+      mcpServers: Record<string, { command: string; args: string[]; cwd?: string }>;
     };
-    assert.equal(mcp.mcpServers.hyper?.command, "node");
-    assert.deepEqual(mcp.mcpServers.hyper?.args, ["${PLUGIN_ROOT}/scripts/mcp-server.mjs"]);
-    assert.ok(
-      readFileSync(resolve(PLUGIN_ROOT, "skills/hyper-call/SKILL.md"), "utf8").includes(
-        "codex app-server",
-      ),
-    );
+    assert.equal(dotMcp.mcpServers.hyper?.command, "node");
+    assert.deepEqual(dotMcp.mcpServers.hyper?.args, ["./scripts/codex-mcp-server.mjs"]);
+    assert.equal(dotMcp.mcpServers.hyper?.cwd, ".");
+
+    const marketplace = JSON.parse(
+      readFileSync(resolve(PLUGIN_ROOT, "../../.agents/plugins/marketplace.json"), "utf8"),
+    ) as {
+      name: string;
+      plugins: Array<{ name: string; source: { path: string } }>;
+    };
+    assert.equal(marketplace.name, "hypervideo-plugins");
+    assert.equal(marketplace.plugins[0]?.name, "hyper");
+    assert.equal(marketplace.plugins[0]?.source.path, "./harnesses/codex");
+
+    const skill = readFileSync(resolve(PLUGIN_ROOT, "skills/hyper-call/SKILL.md"), "utf8");
+    assert.ok(skill.includes("hyper_call_join"));
+    assert.ok(skill.includes("codex app-server"));
   });
 
   it("connectCodexAppServer drives codex app-server turns, streams deltas & tools, and interrupts on cancel", async () => {

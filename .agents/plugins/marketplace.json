@@ -1,0 +1,20 @@
+{
+  "name": "hypervideo-plugins",
+  "interface": {
+    "displayName": "Hyper Plugins"
+  },
+  "plugins": [
+    {
+      "name": "hyper",
+      "source": {
+        "source": "local",
+        "path": "./harnesses/codex"
+      },
+      "policy": {
+        "installation": "AVAILABLE",
+        "authentication": "ON_INSTALL"
+      },
+      "category": "Developer Tools"
+    }
+  ]
+}

@@ -16,7 +16,18 @@
  */
 import type { Readable, Writable } from "node:stream";
 import type { AgentIdentity, ApproveMode } from "./protocol.js";
-export type McpServerMode = "claude-channel" | "standard";
+export type McpServerMode = "claude-channel" | "codex-queue" | "standard";
+export interface ResolvedCodexSession {
+    readonly threadId: string;
+    readonly cwd?: string;
+    readonly codexHome?: string;
+}
+/**
+ * Infers CODEX_HOME from env, from a plugin cache directory path
+ * (`<CODEX_HOME>/plugins/cache/<marketplace>/<plugin>/<version>`), or `~/.codex`.
+ */
+export declare function inferCodexHome(cwdHint?: string): string;
+export declare function resolveActiveCodexSession(cwd?: string, codexHomeHint?: string): ResolvedCodexSession | null;
 export interface HyperMcpServerOptions {
     readonly mode: McpServerMode;
     readonly identity: AgentIdentity;
@@ -39,6 +50,9 @@ export declare class HyperMcpServer {
     private unconsumedTurnIds;
     private waiters;
     private rl;
+    private pendingLogin;
+    private activeJoinCwd;
+    private pinnedCodexSession;
     constructor(options: HyperMcpServerOptions);
     start(): void;
     close(): void;
@@ -54,6 +68,7 @@ export declare class HyperMcpServer {
         readonly meetingTools: readonly string[];
     }>;
     private handleIncomingTurn;
+    private queueIntoCodexThread;
     private cleanupSession;
     private write;
     private sendResult;

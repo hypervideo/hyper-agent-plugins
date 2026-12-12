@@ -1,0 +1,27 @@
+{
+  "name": "hyper",
+  "version": "0.1.0",
+  "description": "Connect OpenAI Codex CLI directly to live Hyper video calls with zero-arg join and automatic in-thread voice turn queueing.",
+  "author": {
+    "name": "Hypervideo",
+    "url": "https://hyper.video"
+  },
+  "homepage": "https://hyper.video",
+  "repository": "https://github.com/hypervideo/hyper-agent-plugins",
+  "license": "MPL-2.0",
+  "keywords": ["hyper", "video-call", "voice", "meeting", "mcp"],
+  "skills": "./skills/",
+  "mcpServers": "./.mcp.json",
+  "interface": {
+    "displayName": "Hyper",
+    "shortDescription": "Join live Hyper video calls directly inside your Codex session",
+    "developerName": "Hypervideo",
+    "category": "Developer Tools",
+    "capabilities": ["Interactive", "Write"],
+    "websiteURL": "https://hyper.video",
+    "defaultPrompt": [
+      "Join my Hyper call",
+      "Sign in to Hyper so I can join calls with 1-click approval"
+    ]
+  }
+}

@@ -18,9 +18,23 @@ import json
 from typing import Any, Awaitable, Callable, Dict, Optional
 
 try:
-    from .bridge import HyperCallBridge, TurnContext
+    from .bridge import (
+        HyperCallBridge,
+        TurnContext,
+        is_direct_link_input,
+        poll_device_login,
+        request_zero_arg_call_join,
+        start_device_login,
+    )
 except ImportError:  # pragma: no cover - direct script loading
-    from bridge import HyperCallBridge, TurnContext
+    from bridge import (
+        HyperCallBridge,
+        TurnContext,
+        is_direct_link_input,
+        poll_device_login,
+        request_zero_arg_call_join,
+        start_device_login,
+    )
 
 
 def _classify_tool_kind(tool_name: str) -> str:
@@ -65,15 +79,34 @@ class HyperPlatformAdapter:
 
     async def connect(
         self,
-        link: str,
+        link: str = "",
         *,
         cwd: Optional[str] = None,
         approve: Optional[str] = None,
+        api_url: Optional[str] = None,
+        meeting_code: Optional[str] = None,
         wait_ready_timeout: float = 5.0,
     ) -> Dict[str, Any]:
         if self._bridge is not None:
             await self._bridge.disconnect(0)
             self._bridge = None
+
+        trimmed = link.strip()
+        resolved_link = trimmed
+        env_token: Optional[str] = None
+        meeting_name: Optional[str] = None
+
+        if not trimmed or not is_direct_link_input(trimmed):
+            approved = await request_zero_arg_call_join(
+                agent_name="Hermes",
+                vendor="unknown",
+                cwd=cwd,
+                meeting_code=meeting_code or (trimmed or None),
+                api_url=api_url,
+            )
+            resolved_link = approved["url"]
+            env_token = approved["token"]
+            meeting_name = approved.get("meetingName")
 
         async def _on_prompt(turn: TurnContext) -> Optional[str]:
             if self._message_handler is None:
@@ -89,8 +122,9 @@ class HyperPlatformAdapter:
             return await self._message_handler(event)
 
         bridge = await HyperCallBridge.connect(
-            link,
+            resolved_link,
             _on_prompt,
+            env_token=env_token,
             cwd=cwd,
             approve=approve or self._approve,
             name="hermes",
@@ -103,12 +137,15 @@ class HyperPlatformAdapter:
         except asyncio.TimeoutError:
             pass
 
-        return {
+        result: Dict[str, Any] = {
             "connected": True,
             "phase": bridge.phase,
             "session_id": bridge.session_id,
             "meeting_tools": [t.get("name") for t in bridge.meeting_tools],
         }
+        if meeting_name:
+            result["meeting_name"] = meeting_name
+        return result
 
     async def disconnect(self) -> Dict[str, Any]:
         if self._bridge is None:
@@ -164,14 +201,38 @@ def register(ctx: Any) -> HyperPlatformAdapter:
 
     # 2. Register native Hermes tools so the agent (or `/hyper` prompts) can join/interact directly.
     if hasattr(ctx, "register_tool"):
+        async def _login(args: Dict[str, Any], **_kwargs: Any) -> str:
+            start = await start_device_login(
+                api_url=args.get("api_url"),
+                auth_url=args.get("auth_url"),
+            )
+            if args.get("wait") is True:
+                stored = await poll_device_login(start)
+                return json.dumps(
+                    {
+                        "signed_in": True,
+                        "api_url": stored["apiUrl"],
+                        "message": "Signed in to Hyper. You can now call `hyper_call_join` with no arguments.",
+                    }
+                )
+            asyncio.create_task(poll_device_login(start))
+            return json.dumps(
+                {
+                    "signed_in": False,
+                    "user_code": start["userCode"],
+                    "verification_url": start["verificationUriComplete"],
+                    "message": f"Open {start['verificationUriComplete']} and approve code {start['userCode']}. Once approved, call `hyper_call_join` with no arguments.",
+                }
+            )
+
         async def _join(args: Dict[str, Any], **_kwargs: Any) -> str:
             link = str(args.get("link") or "").strip()
-            if not link:
-                raise ValueError("`link` is required (paste the pairing code from Hyper).")
             res = await adapter.connect(
                 link,
                 cwd=args.get("cwd"),
                 approve=args.get("approve"),
+                api_url=args.get("api_url"),
+                meeting_code=args.get("meeting_code"),
             )
             return json.dumps(res)
 
@@ -192,19 +253,37 @@ def register(ctx: Any) -> HyperPlatformAdapter:
             return json.dumps(res)
 
         ctx.register_tool(
+            name="hyper_call_login",
+            toolset="hyper",
+            schema={
+                "name": "hyper_call_login",
+                "description": "Sign in to your Hyper account once (RFC 8628 device flow) so `hyper_call_join` works with zero arguments and 1-click in-call approval.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "api_url": {"type": "string"},
+                        "auth_url": {"type": "string"},
+                        "wait": {"type": "boolean"},
+                    },
+                },
+            },
+            handler=_login,
+        )
+        ctx.register_tool(
             name="hyper_call_join",
             toolset="hyper",
             schema={
                 "name": "hyper_call_join",
-                "description": "Join a live Hyper video call using a pairing code (`hyper_link_v1...`), `hyper-agent://join?...` URI, or link snippet.",
+                "description": "Join your live Hyper video call. Call with NO arguments (if signed in via `hyper_call_login`) for 1-click approval inside the call, or pass a pairing code (`hyper_link_v1...`).",
                 "parameters": {
                     "type": "object",
                     "properties": {
                         "link": {"type": "string"},
+                        "meeting_code": {"type": "string"},
+                        "api_url": {"type": "string"},
                         "cwd": {"type": "string"},
                         "approve": {"type": "string", "enum": ["ask", "all", "reject"]},
                     },
-                    "required": ["link"],
                 },
             },
             handler=_join,
