@@ -5,45 +5,29 @@
  *   { "plugin": ["@hypervideo/opencode-plugin"] }
  *
  * Usage inside OpenCode:
- *   /hyper join hyper_link_v1.<pairing-code>
+ *   /hyper login
+ *   /hyper join [meeting-code]
  *   /hyper status
  *   /hyper leave
  *
- * Connects the active OpenCode session directly to the Hyper call gateway over
- * WebSocket (`HyperCallSession`):
- *  - Serializes spoken prompts safely into `client.session.prompt(...)` so they
- *    never race with active tool executions
- *  - Cancels immediately via `client.session.abort(...)` when a participant
- *    says "stop"
+ * Drives local `hyper-headless-cli join --stdio-bridge` + `hyper-lite`'s
+ * canonical `/mcp` server via `HyperCallSession`:
+ *  - Serializes incoming spoken tasks safely into `client.session.prompt(...)`
  *  - Streams live `tool.execute.before` / `tool.execute.after` progress to the
- *    Hyper meeting activity card
- *  - Exposes `hyper_call_join`, `hyper_call_leave`, `hyper_call_status`,
- *    `hyper_post_chat`, and `hyper_call_tool` (open-canvas, transcript, etc.)
- *    as native OpenCode tools
+ *    Hyper agent tile task list
+ *  - Exposes `hyper_call_login`, `hyper_call_join`, `hyper_call_leave`,
+ *    `hyper_call_status`, `hyper_call_say`, `hyper_post_chat`, and
+ *    `hyper_call_tool` (canonical Hyper MCP) as native OpenCode tools
  */
 
 import {
   type AcpToolKind,
-  type ApproveMode,
   HyperCallSession,
+  type HyperLiteMcpClient,
   pollDeviceLogin,
   type PromptTurnContext,
-  requestZeroArgCallJoin,
   startDeviceLogin,
 } from "@hypervideo/agent-bridge";
-
-function isDirectLinkInput(raw: string): boolean {
-  const trimmed = raw.trim();
-  return (
-    trimmed.startsWith("hyper_link_v1.") ||
-    trimmed.startsWith("hyper-agent://") ||
-    trimmed.startsWith("ws://") ||
-    trimmed.startsWith("wss://") ||
-    trimmed.includes("HYPER_AGENT_LINK") ||
-    trimmed.includes("hyper_link_v1.") ||
-    trimmed.includes("wss://")
-  );
-}
 
 /** Structural subset of `@opencode-ai/plugin`'s `PluginInput` so no runtime dep is required. */
 export interface OpenCodeSessionClient {
@@ -157,7 +141,9 @@ function extractResponseText(
 
 export interface HyperOpenCodePluginOptions {
   readonly title?: string;
-  readonly approve?: ApproveMode;
+  readonly cliBin?: string;
+  readonly cliCommand?: readonly string[];
+  readonly mcpClient?: HyperLiteMcpClient | null;
 }
 
 export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOptions = {}) {
@@ -195,7 +181,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         }
       }
       throw new Error(
-        "No active OpenCode session ID yet. Send a message or run `/hyper join <code>` inside a session.",
+        "No active OpenCode session ID yet. Send a message or run `/hyper join` inside a session.",
       );
     };
 
@@ -224,10 +210,9 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
     };
 
     const joinCall = async (
-      linkInput: string,
+      meetingArg: string,
       opts: {
         readonly sessionID?: string;
-        readonly approve?: ApproveMode;
         readonly apiUrl?: string;
         readonly meetingCode?: string;
       } = {},
@@ -236,67 +221,33 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         activeOpenCodeSessionId = opts.sessionID;
       }
       if (session) {
-        session.disconnect(0);
+        session.disconnect();
         session = null;
       }
 
-      const trimmedLink = linkInput.trim();
-      let resolvedLink = trimmedLink;
-      let resolvedToken = process.env.HYPER_AGENT_LINK_TOKEN;
-      let meetingName: string | undefined;
-
-      if (!trimmedLink || !isDirectLinkInput(trimmedLink)) {
-        const approved = await requestZeroArgCallJoin({
-          agentName: pluginOptions.title ?? "OpenCode",
-          vendor: "unknown",
-          cwd,
-          meetingCode: opts.meetingCode ?? (trimmedLink || undefined),
-          apiUrl: opts.apiUrl,
-          onStatus: (msg) => {
-            void notify(msg, "info");
-          },
-        });
-        resolvedLink = approved.url;
-        resolvedToken = approved.token;
-        meetingName = approved.meetingName;
-      }
-
-      let readyTools: string[] = [];
-      let resolveReady!: () => void;
-      const readyPromise = new Promise<void>((resolve) => {
-        resolveReady = resolve;
-      });
+      const meetingCode = opts.meetingCode ?? (meetingArg.trim() || undefined);
 
       const nextSession = await HyperCallSession.connect({
-        link: resolvedLink,
-        envToken: resolvedToken,
         identity: {
           name: "opencode",
           title: pluginOptions.title ?? "OpenCode",
-          version: "0.1.0",
+          version: "0.2.0",
           program: "opencode",
         },
+        meetingCode,
+        apiUrl: opts.apiUrl,
+        cliBin: pluginOptions.cliBin,
+        cliCommand: pluginOptions.cliCommand,
+        mcpClient: pluginOptions.mcpClient,
         cwd,
-        approve: opts.approve ?? pluginOptions.approve ?? "ask",
-        onReady: ({ tools }) => {
-          readyTools = tools.map((t) => t.name);
-          resolveReady();
+        onReady: (info) => {
+          const modeNote = info.wakeWordAvailable ? "wake word ready" : "manual listen mode";
           void notify(
-            `Connected to Hyper call (${readyTools.length} meeting tools ready)`,
+            `Connected to ${info.meetingName || info.meetingCode} (${modeNote}, ${info.tools.length} MCP tools)`,
             "success",
           );
         },
-        onCancel: async () => {
-          if (activeOpenCodeSessionId && ctx.client.session.abort) {
-            try {
-              await ctx.client.session.abort({ path: { id: activeOpenCodeSessionId } });
-            } catch {
-              // Ignore if session already idle.
-            }
-          }
-        },
         onPrompt: (turn) => {
-          // Serialize prompts so two voice turns can never overlap on the same OpenCode session.
           const run = turnQueue.then(async () => {
             if (turn.signal.aborted) {
               return { stopReason: "cancelled" as const };
@@ -308,7 +259,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
               const response = await ctx.client.session.prompt({
                 path: { id: targetSessionId },
                 body: {
-                  system: turn.systemInstructions ?? undefined,
+                  system: turn.systemInstructions,
                   parts: [{ type: "text", text: turn.prompt }],
                 },
               });
@@ -322,7 +273,6 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
               const answer = extractResponseText(response);
               return { answer: answer || "Done.", stopReason: "end_turn" as const };
             } finally {
-              // Close any tools still marked in-progress on the call card.
               for (const [, acpToolId] of inflightTools) {
                 turn.emitToolUpdate(acpToolId, turn.signal.aborted ? "failed" : "completed");
               }
@@ -349,22 +299,17 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         }
       });
 
-      // Wait briefly for initial handshake & tool list (non-fatal if gateway sends session/new slightly later).
-      await Promise.race([
-        readyPromise,
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 3_000);
-          t.unref?.();
-        }),
-      ]);
-
+      const info = nextSession.readyInfo;
       return JSON.stringify({
         connected: true,
-        ...(meetingName ? { meetingName } : {}),
         phase: nextSession.phase,
-        sessionId: nextSession.currentSessionId,
+        sessionId: info?.sessionId ?? null,
+        meetingCode: info?.meetingCode ?? null,
+        meetingName: info?.meetingName ?? null,
+        voiceEnabled: info?.voiceEnabled ?? false,
+        wakeWordAvailable: info?.wakeWordAvailable ?? false,
         openCodeSessionId: activeOpenCodeSessionId,
-        meetingTools: readyTools,
+        meetingTools: (info?.tools ?? []).map((t) => t.name),
       });
     };
 
@@ -375,7 +320,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
           message: "Not currently connected to a Hyper call.",
         });
       }
-      session.disconnect(0);
+      session.disconnect();
       session = null;
       activeTurn = null;
       await notify("Left Hyper call", "info");
@@ -386,6 +331,8 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
       JSON.stringify({
         connected: session !== null && session.phase !== "closed",
         phase: session?.phase ?? "closed",
+        tileState: session?.tileState ?? "idle",
+        wakeWordAvailable: session?.wakeWordAvailable ?? false,
         sessionId: session?.currentSessionId ?? null,
         openCodeSessionId: activeOpenCodeSessionId,
       });
@@ -396,7 +343,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         if (!commands.hyper) {
           commands.hyper = {
             description:
-              "Connect or disconnect this OpenCode session from a live Hyper video call (/hyper join [code] | login [api-url] | status | leave)",
+              "Connect or disconnect this OpenCode session from a live Hyper video call (/hyper join [meeting-code] | login [api-url] | status | leave)",
             template: "Handle the Hyper call command: $ARGUMENTS",
           };
           config.command = commands;
@@ -416,7 +363,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
           activeOpenCodeSessionId = sid;
         }
         if (event.type === "server.instance.disposed" && session) {
-          session.disconnect(0);
+          session.disconnect();
           session = null;
         }
       },
@@ -440,14 +387,8 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
           return;
         }
 
-        if (
-          sub === "join" ||
-          sub.startsWith("hyper_link_v1.") ||
-          sub.startsWith("hyper-agent://") ||
-          sub.startsWith("wss://")
-        ) {
-          const linkInput = sub === "join" ? tail : rawArgs;
-          const result = await joinCall(linkInput, { sessionID: input.sessionID });
+        if (sub === "join") {
+          const result = await joinCall(tail, { sessionID: input.sessionID });
           output.parts.splice(0, output.parts.length, {
             type: "text",
             text: `Hyper call connected. Summarize this status concisely for the user without calling tools: ${result}`,
@@ -498,11 +439,11 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
       tool: {
         hyper_call_login: {
           description:
-            "Sign in to your Hyper account once (RFC 8628 device flow) so `/hyper join` works with zero arguments and 1-click in-call approval.",
+            "Sign in to your Hyper account once (RFC 8628 device flow, saved to ~/.hyper/auth.json) so `/hyper join` works with zero arguments.",
           args: {
             api_url: {
               type: "string",
-              description: "Optional Hyper API origin (defaults to https://api.hyper.video).",
+              description: "Optional Hyper API origin (defaults to https://api.prod.hyper.video).",
             },
           },
           execute: async (args) => {
@@ -512,17 +453,21 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         },
         hyper_call_join: {
           description:
-            "Join your live Hyper video call. Call with NO arguments (if signed in) for 1-click approval inside the call, or pass a pairing code (`hyper_link_v1...`).",
+            "Join your live Hyper video call via `hyper-headless-cli` as an attested Agent tile. Call with NO arguments to auto-join your active call, or pass `meeting_code`.",
           args: {
-            link: {
+            meeting_code: {
               type: "string",
-              description:
-                "Optional. Omit for zero-arg 1-click approval in your active call, or pass a pairing code from Hyper.",
+              description: "Optional meeting short code when in multiple calls.",
             },
           },
           execute: async (args, context) => {
-            const link = typeof args.link === "string" ? args.link : "";
-            return await joinCall(link, { sessionID: context.sessionID });
+            const meetingCode =
+              typeof args.meeting_code === "string"
+                ? args.meeting_code
+                : typeof args.link === "string"
+                  ? args.link
+                  : "";
+            return await joinCall(meetingCode, { sessionID: context.sessionID });
           },
         },
         hyper_call_leave: {
@@ -533,14 +478,27 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
           description: "Check whether this OpenCode session is connected to a Hyper video call.",
           execute: async () => getStatus(),
         },
+        hyper_call_say: {
+          description: "Speak or queue a short announcement into the live Hyper video call.",
+          args: {
+            text: { type: "string", description: "Short spoken announcement." },
+          },
+          execute: async (args) => {
+            if (!session || session.phase === "closed") {
+              throw new Error("Not connected to a Hyper call. Run `/hyper join` first.");
+            }
+            session.say(String(args.text ?? ""));
+            return JSON.stringify({ ok: true });
+          },
+        },
         hyper_post_chat: {
-          description: "Post a message into the live Hyper video call chat.",
+          description: "Post a message into the live Hyper video call chat via canonical Hyper MCP.",
           args: {
             text: { type: "string", description: "Message text to post to the call chat." },
           },
           execute: async (args) => {
             if (!session || session.phase === "closed") {
-              throw new Error("Not connected to a Hyper call. Run `/hyper join <code>` first.");
+              throw new Error("Not connected to a Hyper call. Run `/hyper join` first.");
             }
             const res = await session.callMeetingTool("post_chat", {
               text: String(args.text ?? ""),
@@ -550,14 +508,14 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         },
         hyper_call_tool: {
           description:
-            "Call any live Hyper meeting tool by name (such as `post_chat`, `hyper_get_open_canvas`, `hyper_get_canvas`, or `hyper_use_canvas_tool`).",
+            "Call any canonical Hyper MCP tool by name (meeting chat, open canvas, docs, meeting context).",
           args: {
-            name: { type: "string", description: "Meeting tool name." },
-            arguments: { type: "object", description: "JSON arguments for the meeting tool." },
+            name: { type: "string", description: "Canonical Hyper MCP tool name." },
+            arguments: { type: "object", description: "JSON arguments for the tool." },
           },
           execute: async (args) => {
             if (!session || session.phase === "closed") {
-              throw new Error("Not connected to a Hyper call. Run `/hyper join <code>` first.");
+              throw new Error("Not connected to a Hyper call. Run `/hyper join` first.");
             }
             const name = typeof args.name === "string" ? args.name : "";
             const toolArgs =

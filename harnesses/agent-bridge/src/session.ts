@@ -1,183 +1,395 @@
 /**
- * Virtual ACP Agent Session host.
+ * High-level Hyper Call session host backed by `hyper-headless-cli` + `hyper-lite`
+ * canonical `/mcp`.
  *
- * Bridges any native coding-agent harness (OpenCode, Claude Code, Antigravity,
- * Pi, Codex app-server, etc.) directly onto the live Hyper gateway WebSocket
- * (`wss://.../link`) without requiring a separate Rust binary or ACP subprocess.
- *
- * Speaks the exact ACP v1 handshake expected by `worker/agent-participant/src/agent.rs`:
- *   - `initialize` → returns `protocolVersion: 1`, `agentInfo`, `systemPrompt` capability
- *   - `session/new` → captures call instructions, opens the in-process `HyperCallMcpClient`
- *   - `session/prompt` → hands the spoken request + transcript context to the harness handler,
- *     streaming `tool_call` / `tool_call_update` / `agent_message_chunk` updates back to the call
- *   - `session/cancel` → aborts the active turn's `AbortController` and resolves with `cancelled`
+ * Bridges any coding-agent harness (Claude Code, OpenCode, Antigravity, Pi,
+ * Codex, Hermes) to a live Hyper video call:
+ *  - Spawns `hyper-headless-cli join --stdio-bridge` for attested `Agent`
+ *    workload admission, canonical transcription wake-word, local duplex voice,
+ *    and Hyper Core bidirectional tile signaling (`agent` / `agent-control`).
+ *  - Opens `HyperLiteMcpClient` against `${apiUrl}/mcp` so meeting tools (chat,
+ *    canvas, docs, meeting context) execute through Hyper's canonical MCP API.
+ *  - Delivers incoming `task_received` events to the harness's `onPrompt`
+ *    handler and forwards live progress (`task_progress`), spoken answers
+ *    (`task_reply`), and failures (`task_failed`) back to the tile & voice model.
  */
 
 import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { HyperCallLink } from "./link.js";
+import { resolveHyperAccessToken } from "./auth.js";
 import {
-  HyperCallMcpClient,
+  type HeadlessCliJoinOptions,
+  HyperHeadlessProcess,
+  type ReadyBridgeEvent,
+  type StateBridgeEvent,
+  type TaskReceivedBridgeEvent,
+  type TranscriptBridgeEvent,
+} from "./headless-cli.js";
+import {
+  HyperLiteMcpClient,
   type McpToolCallResult,
   type McpToolDefinition,
-} from "./mcp-tunnel.js";
-import { parsePairingInput, type ParsedLinkCredentials } from "./pairing.js";
-import {
-  type AcpStopReason,
-  type AcpToolKind,
-  type AcpToolStatus,
-  type AgentIdentity,
-  type ApproveMode,
-  extractPromptText,
-  extractSystemPrompt,
-  type JsonRpcId,
-  type JsonRpcMessage,
-  type LinkFrame,
-  makeAgentMessageChunkFrame,
-  makeToolCallFrame,
-  makeToolCallUpdateFrame,
+} from "./hyper-mcp-client.js";
+import type {
+  AcpToolKind,
+  AcpToolStatus,
+  AgentIdentity,
+  AgentTask,
+  AgentTileState,
+  ListenMode,
 } from "./protocol.js";
 
 export interface PromptTurnContext {
+  readonly taskId: string;
   readonly sessionId: string;
+  readonly speakerId: string;
+  readonly speaker: string;
   readonly prompt: string;
-  readonly systemInstructions: string | null;
+  readonly recentTranscript: string;
+  readonly systemInstructions: string;
   readonly signal: AbortSignal;
-  /** Emits plain-text answer text back to the call (read aloud when participants click Hear update). */
-  readonly emitAnswer: (text: string) => void;
-  /** Reports a tool call start so the meeting activity feed shows live progress. */
+  /** Reports a live progress step shown on the Hyper agent tile task list. */
+  readonly emitProgress: (step: string) => void;
+  /** Emits the concise spoken/tile answer for this task. */
+  readonly emitAnswer: (text: string, tileSummary?: string) => void;
+  /** Reports a tool start (mapped to `task_progress` on the Hyper agent tile). */
   readonly emitToolStart: (title: string, kind?: AcpToolKind, toolCallId?: string) => string;
-  /** Reports a tool call completion or failure. */
+  /** Reports a tool update (mapped to `task_progress` on the Hyper agent tile). */
   readonly emitToolUpdate: (toolCallId: string, status: AcpToolStatus, title?: string) => void;
-  /** Calls any `hyper-call` MCP tool (`post_chat`, `hyper_get_open_canvas`, `hyper_use_canvas_tool`, …). */
+  /** Calls any canonical `hyper-lite` `/mcp` tool (chat, canvas, docs, etc.). */
   readonly callMeetingTool: (
     name: string,
     args?: Record<string, unknown>,
   ) => Promise<McpToolCallResult>;
-  /** Lists currently available `hyper-call` MCP tools. */
+  /** Lists currently available `hyper-lite` `/mcp` tools. */
   readonly listMeetingTools: () => Promise<readonly McpToolDefinition[]>;
 }
 
 export interface HarnessTurnResult {
-  /** Optional final plain-text answer (sent if not already streamed via `emitAnswer`). */
   readonly answer?: string;
-  /** Stop reason (defaults to `"end_turn"`, or `"cancelled"` if aborted). */
-  readonly stopReason?: AcpStopReason;
+  readonly tileSummary?: string;
+  readonly stopReason?: "end_turn" | "cancelled";
+}
+
+export interface HyperCallSessionReadyInfo {
+  readonly sessionId: string;
+  readonly meetingCode: string;
+  readonly meetingName: string;
+  readonly participantId: string;
+  readonly ownerUserPublicId: string;
+  readonly voiceEnabled: boolean;
+  readonly wakeWordAvailable: boolean;
+  readonly mcpUrl: string | null;
+  readonly tools: readonly McpToolDefinition[];
 }
 
 export interface HyperCallSessionOptions {
-  /** Pairing code (`hyper_link_v1...`), `hyper-agent://join?...`, CLI snippet, or `{ url, token }`. */
-  readonly link: string | ParsedLinkCredentials;
-  /** Optional fallback token (e.g. `process.env.HYPER_AGENT_LINK_TOKEN`). */
-  readonly envToken?: string;
-  /** Agent identity reported to the call for tile branding and wake words. */
+  /** Agent identity shown on the call tile and used for wake-word matching. */
   readonly identity: AgentIdentity;
-  /** Local workspace directory announced in `Hello.cwd`. Defaults to `process.cwd()`. */
+  /** Optional Hyper API origin override (defaults to stored auth or `https://api.prod.hyper.video`). */
+  readonly apiUrl?: string;
+  /** Optional meeting short code when in multiple calls. */
+  readonly meetingCode?: string;
+  /** Optional specific meeting session short ID. */
+  readonly sessionId?: string;
+  /** Optional path to `~/.config/hyper/agent.toml`. */
+  readonly configPath?: string;
+  /** Optional path to `~/.hyper/auth.json`. */
+  readonly authPath?: string;
+  /** Optional voice provider override (`openai-realtime` | `none`). */
+  readonly voiceProvider?: "openai-realtime" | "none";
+  /** Override path to `hyper-headless-cli` binary. */
+  readonly cliBin?: string;
+  /** Full custom command argv for `hyper-headless-cli` (primarily for tests). */
+  readonly cliCommand?: readonly string[];
+  /** Working directory. */
   readonly cwd?: string;
-  /** Permission policy advertised in `Hello.approve`. Defaults to `"ask"`. */
-  readonly approve?: ApproveMode;
-  /** Called once `session/new` arrives with the call's instructions and available MCP tools. */
-  readonly onReady?: (info: {
-    readonly sessionId: string;
-    readonly systemInstructions: string | null;
-    readonly tools: readonly McpToolDefinition[];
-  }) => void | Promise<void>;
-  /** Handles one voice-delegated turn from the call. */
+  /** Optional custom canonical MCP client (primarily for tests). */
+  readonly mcpClient?: HyperLiteMcpClient | null;
+  /** Optional explicit MCP endpoint URL override. */
+  readonly mcpUrl?: string;
+  /** Optional explicit access token override for canonical MCP. */
+  readonly accessToken?: string;
+  /** Called once `hyper-headless-cli` emits `ready` and MCP tools are discovered. */
+  readonly onReady?: (info: HyperCallSessionReadyInfo) => void | Promise<void>;
+  /** Handles each incoming spoken/voice-delegated task from the call. */
   readonly onPrompt: (turn: PromptTurnContext) => Promise<HarnessTurnResult | string | void>;
-  /** Optional hook invoked immediately when a participant says `"stop"` (`session/cancel`). */
-  readonly onCancel?: (sessionId: string) => void | Promise<void>;
-  /** Optional connection timeout in milliseconds. */
-  readonly timeoutMs?: number;
+  /** Called whenever the agent tile state updates. */
+  readonly onState?: (state: StateBridgeEvent) => void;
+  /** Called on live room transcript lines (when room transcription is enabled). */
+  readonly onTranscript?: (line: TranscriptBridgeEvent) => void;
+  /** Ready handshake timeout in milliseconds (default 30s). */
+  readonly readyTimeoutMs?: number;
+  /** Optional stderr logger from `hyper-headless-cli`. */
+  readonly log?: (line: string) => void;
 }
 
 export type SessionPhase = "connecting" | "ready" | "working" | "closed";
 
 export class HyperCallSession extends EventEmitter {
-  private readonly link: HyperCallLink;
-  private readonly mcp: HyperCallMcpClient;
+  private readonly proc: HyperHeadlessProcess;
+  private readonly mcp: HyperLiteMcpClient | null;
   private readonly options: HyperCallSessionOptions;
-  private sessionId: string | null = null;
-  private systemInstructions: string | null = null;
-  private activeTurn: {
-    readonly requestId: JsonRpcId;
-    readonly controller: AbortController;
-  } | null = null;
+  private readonly activeTurns = new Map<string, AbortController>();
+  private readonly transcriptBuffer: TranscriptBridgeEvent[] = [];
+
   private _phase: SessionPhase = "connecting";
+  private _readyInfo: HyperCallSessionReadyInfo | null = null;
+  private _tileState: AgentTileState = "idle";
+  private _listening = false;
+  private _listenMode: ListenMode = "manual";
+  private _wakeWordAvailable = false;
+  private _tasks: readonly AgentTask[] = [];
 
-  private constructor(link: HyperCallLink, options: HyperCallSessionOptions) {
+  private constructor(
+    proc: HyperHeadlessProcess,
+    mcp: HyperLiteMcpClient | null,
+    options: HyperCallSessionOptions,
+  ) {
     super();
-    this.link = link;
+    this.proc = proc;
+    this.mcp = mcp;
     this.options = options;
-    this.mcp = new HyperCallMcpClient(link, 1);
 
-    link.on("frame", (frame: LinkFrame) => {
-      if (frame.channel === "acp") {
-        void this.handleAcp(frame.data);
+    proc.on("state", (ev: StateBridgeEvent) => {
+      this._tileState = ev.state;
+      this._listening = ev.listening;
+      this._listenMode = ev.listen_mode;
+      this._wakeWordAvailable = ev.wake_word_available;
+      this._tasks = ev.tasks;
+      this.options.onState?.(ev);
+      this.emit("state", ev);
+    });
+
+    proc.on("transcript", (ev: TranscriptBridgeEvent) => {
+      if (ev.is_final) {
+        this.transcriptBuffer.push(ev);
+        if (this.transcriptBuffer.length > 50) {
+          this.transcriptBuffer.shift();
+        }
+      }
+      this.options.onTranscript?.(ev);
+      this.emit("transcript", ev);
+    });
+
+    proc.on("task_received", (ev: TaskReceivedBridgeEvent) => {
+      void this.handleTask(ev);
+    });
+
+    proc.on("error", (err: unknown) => {
+      const error =
+        err instanceof Error
+          ? err
+          : typeof err === "object" && err !== null && "message" in err
+            ? new Error(String((err as { message: unknown }).message))
+            : new Error(String(err));
+      if (this.listenerCount("error") > 0) {
+        this.emit("error", error);
       }
     });
 
-    link.on("error", (err: Error) => {
-      this.emit("error", err);
-    });
-
-    link.on("close", (code: number, reason: string) => {
+    proc.on("close", (code: number, reason: string) => {
       this.setPhase("closed");
-      if (this.activeTurn) {
-        this.activeTurn.controller.abort(new Error("Hyper call link closed"));
-        this.activeTurn = null;
+      for (const [, controller] of this.activeTurns) {
+        controller.abort(new Error(`Hyper call ended: ${reason}`));
       }
-      this.mcp.close();
+      this.activeTurns.clear();
+      this.mcp?.close();
       this.emit("close", code, reason);
     });
   }
 
   static async connect(options: HyperCallSessionOptions): Promise<HyperCallSession> {
-    const creds = parsePairingInput(options.link, options.envToken);
-    const link = await HyperCallLink.connect({
-      url: creds.url,
-      token: creds.token,
-      agent: options.identity.program,
-      approve: options.approve ?? "ask",
-      cwd: options.cwd ?? process.cwd(),
-      timeoutMs: options.timeoutMs,
+    const cliOpts: HeadlessCliJoinOptions = {
+      cliBin: options.cliBin,
+      command: options.cliCommand,
+      displayName: options.identity.title || options.identity.name,
+      wakeNames: options.identity.wakeNames,
+      apiUrl: options.apiUrl,
+      sessionId: options.sessionId,
+      meetingCode: options.meetingCode,
+      configPath: options.configPath,
+      authPath: options.authPath,
+      voiceProvider: options.voiceProvider,
+      cwd: options.cwd,
+      onStderr: options.log,
+    };
+
+    const proc = HyperHeadlessProcess.spawn(cliOpts);
+
+    let mcpClient: HyperLiteMcpClient | null = null;
+    if (options.mcpClient !== undefined) {
+      mcpClient = options.mcpClient;
+    } else {
+      const creds = resolveHyperAccessToken({
+        apiUrl: options.apiUrl,
+        authPath: options.authPath,
+      });
+      const token = options.accessToken ?? creds?.accessToken;
+      const mcpUrl = options.mcpUrl ?? (creds ? `${creds.apiUrl}/mcp` : null);
+      if (token && mcpUrl) {
+        mcpClient = new HyperLiteMcpClient({
+          url: mcpUrl,
+          accessToken: token,
+          clientName: options.identity.name,
+          clientVersion: options.identity.version,
+        });
+      }
+    }
+
+    const session = new HyperCallSession(proc, mcpClient, options);
+
+    const readyEvent = await new Promise<ReadyBridgeEvent>((resolve, reject) => {
+      const timeoutMs = options.readyTimeoutMs ?? 30_000;
+      const timer = setTimeout(() => {
+        cleanup();
+        proc.leave();
+        reject(new Error(`Timed out waiting for hyper-headless-cli to join call (${timeoutMs}ms)`));
+      }, timeoutMs);
+      timer.unref?.();
+
+      const onReady = (ev: ReadyBridgeEvent) => {
+        cleanup();
+        resolve(ev);
+      };
+      const onError = (err: Error) => {
+        cleanup();
+        reject(err);
+      };
+      const onClose = (_code: number, reason: string) => {
+        cleanup();
+        reject(
+          new Error(
+            `hyper-headless-cli exited before joining call (${reason || proc.lastStderr || "unknown"})`,
+          ),
+        );
+      };
+      const cleanup = () => {
+        clearTimeout(timer);
+        proc.off("ready", onReady);
+        proc.off("error", onError);
+        proc.off("close", onClose);
+      };
+
+      proc.once("ready", onReady);
+      proc.once("error", onError);
+      proc.once("close", onClose);
     });
-    return new HyperCallSession(link, options);
+
+    let tools: readonly McpToolDefinition[] = [];
+    if (mcpClient) {
+      try {
+        await mcpClient.initialize();
+        tools = await mcpClient.listTools();
+      } catch (err) {
+        session.emit(
+          "warning",
+          `Canonical Hyper MCP init skipped: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
+
+    const info: HyperCallSessionReadyInfo = {
+      sessionId: readyEvent.session_id,
+      meetingCode: readyEvent.meeting_code,
+      meetingName: readyEvent.meeting_name,
+      participantId: readyEvent.participant_id,
+      ownerUserPublicId: readyEvent.owner_user_public_id,
+      voiceEnabled: readyEvent.voice_enabled,
+      wakeWordAvailable: readyEvent.wake_word_available,
+      mcpUrl: mcpClient?.mcpUrl ?? null,
+      tools,
+    };
+
+    session._readyInfo = info;
+    session._wakeWordAvailable = readyEvent.wake_word_available;
+    session._listenMode = readyEvent.wake_word_available ? "wakeWord" : "manual";
+    session.setPhase("ready");
+    session.emit("ready", info);
+    await options.onReady?.(info);
+    return session;
   }
 
   get phase(): SessionPhase {
     return this._phase;
   }
 
+  get readyInfo(): HyperCallSessionReadyInfo | null {
+    return this._readyInfo;
+  }
+
   get currentSessionId(): string | null {
-    return this.sessionId;
+    return this._readyInfo?.sessionId ?? null;
   }
 
-  get mcpClient(): HyperCallMcpClient {
-    return this.mcp;
+  get tileState(): AgentTileState {
+    return this._tileState;
   }
 
-  get instructions(): string | null {
-    return this.systemInstructions;
+  get listening(): boolean {
+    return this._listening;
   }
 
-  /** Lists the call's `hyper-call` MCP tools (e.g. `post_chat`, canvas tools). */
-  listMeetingTools(refresh = false): Promise<readonly McpToolDefinition[]> {
-    return this.mcp.listTools({ refresh });
+  get listenMode(): ListenMode {
+    return this._listenMode;
   }
 
-  /** Invokes a `hyper-call` MCP tool directly over the link. */
-  callMeetingTool(name: string, args: Record<string, unknown> = {}): Promise<McpToolCallResult> {
-    return this.mcp.callTool(name, args);
+  get wakeWordAvailable(): boolean {
+    return this._wakeWordAvailable;
   }
 
-  /** Gracefully leaves the call and closes the WebSocket link. */
-  disconnect(exitCode = 0): void {
-    if (this.activeTurn) {
-      this.activeTurn.controller.abort(new Error("Disconnected by user"));
-      this.activeTurn = null;
+  get tasks(): readonly AgentTask[] {
+    return this._tasks;
+  }
+
+  get recentTranscript(): readonly TranscriptBridgeEvent[] {
+    return this.transcriptBuffer;
+  }
+
+  /** Speaks or queues a short announcement into the call via `hyper-headless-cli`. */
+  say(text: string): void {
+    if (!text.trim()) return;
+    this.proc.sendSay(text.trim());
+  }
+
+  /** Updates the agent tile display name and optional wake-word aliases. */
+  setName(name: string, wakeNames?: readonly string[]): void {
+    if (!name.trim()) return;
+    this.proc.setName(name.trim(), wakeNames);
+  }
+
+  /** Reports live progress for a specific task ID onto the agent tile. */
+  reportProgress(taskId: string, step: string): void {
+    this.proc.sendProgress(taskId, step);
+  }
+
+  /** Lists tools exposed by `hyper-lite`'s canonical `/mcp` server. */
+  async listMeetingTools(refresh = false): Promise<readonly McpToolDefinition[]> {
+    if (!this.mcp) return [];
+    return await this.mcp.listTools({ refresh });
+  }
+
+  /** Invokes a tool on `hyper-lite`'s canonical `/mcp` server (chat, canvas, docs, etc.). */
+  async callMeetingTool(
+    name: string,
+    args: Record<string, unknown> = {},
+  ): Promise<McpToolCallResult> {
+    if (!this.mcp) {
+      throw new Error(
+        "Canonical Hyper MCP client is not configured (sign in with `hyper_call_login` first).",
+      );
     }
-    this.mcp.close();
-    this.link.close(exitCode);
+    return await this.mcp.callTool(name, args);
+  }
+
+  /** Gracefully leaves the call and shuts down `hyper-headless-cli`. */
+  disconnect(): void {
+    for (const [, controller] of this.activeTurns) {
+      controller.abort(new Error("Disconnected by user"));
+    }
+    this.activeTurns.clear();
+    this.mcp?.close();
+    this.proc.leave();
     this.setPhase("closed");
   }
 
@@ -187,160 +399,101 @@ export class HyperCallSession extends EventEmitter {
     this.emit("phase", phase);
   }
 
-  private sendAcpResult(id: JsonRpcId, result: unknown): void {
-    this.link.send({
-      channel: "acp",
-      data: { jsonrpc: "2.0", id, result },
-    });
+  private buildSystemInstructions(): string {
+    const meetingName = this._readyInfo?.meetingName || this._readyInfo?.meetingCode || "Hyper call";
+    const lines = [
+      `You are connected to the live Hyper video call "${meetingName}" (session ${this._readyInfo?.sessionId ?? "active"}).`,
+      "Keep spoken replies concise, direct, and conversational (1–3 sentences unless asked for detail).",
+      "Only write to meeting chat when explicitly asked or when sharing links/code/structured output.",
+    ];
+    if (this._readyInfo && !this._readyInfo.wakeWordAvailable) {
+      lines.push(
+        "Room transcription is currently off; the agent tile is in manual Listen mode until a participant enables captions.",
+      );
+    }
+    return lines.join(" ");
   }
 
-  private sendAcpError(id: JsonRpcId, code: number, message: string): void {
-    this.link.send({
-      channel: "acp",
-      data: { jsonrpc: "2.0", id, error: { code, message } },
-    });
-  }
+  private async handleTask(ev: TaskReceivedBridgeEvent): Promise<void> {
+    const controller = new AbortController();
+    this.activeTurns.set(ev.task_id, controller);
+    this.setPhase("working");
 
-  private async handleAcp(msg: JsonRpcMessage): Promise<void> {
-    const method = msg.method;
-    const id = msg.id;
+    let answered = false;
+    const emitProgress = (step: string) => {
+      if (!step.trim() || controller.signal.aborted) return;
+      this.proc.sendProgress(ev.task_id, step.trim());
+    };
+    const emitAnswer = (text: string, tileSummary?: string) => {
+      if (!text.trim() || answered || controller.signal.aborted) return;
+      answered = true;
+      this.proc.sendReply(ev.task_id, text.trim(), tileSummary);
+    };
+    const emitToolStart = (
+      title: string,
+      _kind: AcpToolKind = "other",
+      toolCallId = `tool-${randomUUID().slice(0, 8)}`,
+    ): string => {
+      emitProgress(title);
+      return toolCallId;
+    };
+    const emitToolUpdate = (
+      _toolCallId: string,
+      status: AcpToolStatus,
+      title?: string,
+    ) => {
+      if (title) {
+        emitProgress(title);
+      } else if (status === "failed") {
+        emitProgress("Tool step failed");
+      }
+    };
 
-    if (method === "initialize" && id !== undefined) {
-      const { name, title, version } = this.options.identity;
-      this.sendAcpResult(id, {
-        protocolVersion: 1,
-        agentCapabilities: {
-          sessionCapabilities: {
-            systemPrompt: {},
-          },
-        },
-        agentInfo: {
-          name,
-          title,
-          version,
-        },
+    try {
+      const promptText = ev.recent_transcript.trim()
+        ? `${ev.speaker} asked: ${ev.request}\n\nRecent transcript:\n${ev.recent_transcript}`
+        : `${ev.speaker} asked: ${ev.request}`;
+
+      const raw = await this.options.onPrompt({
+        taskId: ev.task_id,
+        sessionId: this._readyInfo?.sessionId ?? "hyper",
+        speakerId: ev.speaker_id,
+        speaker: ev.speaker,
+        prompt: promptText,
+        recentTranscript: ev.recent_transcript,
+        systemInstructions: this.buildSystemInstructions(),
+        signal: controller.signal,
+        emitProgress,
+        emitAnswer,
+        emitToolStart,
+        emitToolUpdate,
+        callMeetingTool: (name, args) => this.callMeetingTool(name, args),
+        listMeetingTools: () => this.listMeetingTools(),
       });
-      return;
-    }
 
-    if (method === "session/new" && id !== undefined) {
-      const sessionId = `hyper-${randomUUID()}`;
-      this.sessionId = sessionId;
-      this.systemInstructions = extractSystemPrompt(msg.params);
-      this.sendAcpResult(id, { sessionId });
-
-      // Open the tunneled MCP client so `hyper-call` tools are ready before the first turn.
-      let tools: readonly McpToolDefinition[] = [];
-      try {
-        await this.mcp.open({
-          name: this.options.identity.name,
-          version: this.options.identity.version,
-        });
-        tools = await this.mcp.listTools();
-      } catch (err) {
-        this.emit("warning", err instanceof Error ? err.message : String(err));
-      }
-
-      this.setPhase("ready");
-      this.emit("ready", { sessionId, systemInstructions: this.systemInstructions, tools });
-      await this.options.onReady?.({
-        sessionId,
-        systemInstructions: this.systemInstructions,
-        tools,
-      });
-      return;
-    }
-
-    if (method === "session/cancel") {
-      const active = this.activeTurn;
-      if (active) {
-        active.controller.abort(new Error("Cancelled by call participant"));
-      }
-      if (this.sessionId) {
-        await this.options.onCancel?.(this.sessionId);
-      }
-      return;
-    }
-
-    if (method === "session/prompt" && id !== undefined) {
-      const sessionId = this.sessionId ?? (msg.params?.sessionId as string | undefined) ?? "hyper";
-      if (this.activeTurn !== null) {
-        this.sendAcpError(id, -32001, "Agent is already handling an active prompt turn");
+      if (controller.signal.aborted) {
         return;
       }
 
-      const prompt = extractPromptText(msg.params);
-      const controller = new AbortController();
-      this.activeTurn = { requestId: id, controller };
-      this.setPhase("working");
-
-      let emittedAnswer = false;
-      const emitAnswer = (text: string) => {
-        if (!text) return;
-        emittedAnswer = true;
-        this.link.send(makeAgentMessageChunkFrame(sessionId, text));
-      };
-      const emitToolStart = (
-        title: string,
-        kind: AcpToolKind = "other",
-        toolCallId = `tool-${randomUUID().slice(0, 8)}`,
-      ): string => {
-        this.link.send(makeToolCallFrame(sessionId, toolCallId, title, kind, "in_progress"));
-        return toolCallId;
-      };
-      const emitToolUpdate = (toolCallId: string, status: AcpToolStatus, title?: string) => {
-        this.link.send(makeToolCallUpdateFrame(sessionId, toolCallId, status, title));
-      };
-
-      try {
-        const raw = await this.options.onPrompt({
-          sessionId,
-          prompt,
-          systemInstructions: this.systemInstructions,
-          signal: controller.signal,
-          emitAnswer,
-          emitToolStart,
-          emitToolUpdate,
-          callMeetingTool: (name, args) => this.callMeetingTool(name, args),
-          listMeetingTools: () => this.listMeetingTools(),
-        });
-
-        let stopReason: AcpStopReason = controller.signal.aborted ? "cancelled" : "end_turn";
-        if (typeof raw === "string") {
-          if (raw.trim() && !emittedAnswer && !controller.signal.aborted) {
-            emitAnswer(raw);
-          }
-        } else if (raw && typeof raw === "object") {
-          if (raw.stopReason) {
-            stopReason = raw.stopReason;
-          }
-          if (raw.answer?.trim() && !emittedAnswer && stopReason !== "cancelled") {
-            emitAnswer(raw.answer);
-          }
+      if (typeof raw === "string") {
+        if (raw.trim() && !answered) {
+          emitAnswer(raw);
         }
-
-        this.sendAcpResult(id, { stopReason });
-      } catch (err) {
-        if (controller.signal.aborted) {
-          this.sendAcpResult(id, { stopReason: "cancelled" });
-        } else {
-          const message = err instanceof Error ? err.message : String(err);
-          this.sendAcpError(id, -32000, message);
-        }
-      } finally {
-        if (this.activeTurn?.requestId === id) {
-          this.activeTurn = null;
-        }
-        if (this._phase !== "closed") {
-          this.setPhase("ready");
+      } else if (raw && typeof raw === "object") {
+        if (raw.stopReason !== "cancelled" && raw.answer?.trim() && !answered) {
+          emitAnswer(raw.answer, raw.tileSummary);
         }
       }
-      return;
-    }
-
-    // Unknown ACP request with an id -> return standard Method Not Found error so the participant never hangs.
-    if (id !== undefined && method !== undefined) {
-      this.sendAcpError(id, -32601, `Method not found: ${method}`);
+    } catch (err) {
+      if (!controller.signal.aborted && !answered) {
+        const message = err instanceof Error ? err.message : String(err);
+        this.proc.sendFailed(ev.task_id, message);
+      }
+    } finally {
+      this.activeTurns.delete(ev.task_id);
+      if (this._phase !== "closed" && this.activeTurns.size === 0) {
+        this.setPhase("ready");
+      }
     }
   }
 }

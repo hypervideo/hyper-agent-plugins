@@ -1,13 +1,12 @@
 /**
- * Zero-dependency OAuth Device Flow (`hyper login`) and zero-arg call join
- * client for Hyper Agent Plugins.
+ * Zero-dependency OAuth Device Flow (`hyper-agent login`) and active session
+ * discovery for Hyper Agent Plugins.
  *
- * Uses Hyper's existing RFC 8628 MCP OAuth Device Authorization server
- * (`/.well-known/oauth-protected-resource/mcp` -> `/v1/auth/mcp/device/code`
- * -> `/v1/auth/mcp/token`) and `/v1/agent/join-requests` for 1-click in-call
- * approval without copying any pairing hash.
+ * Shares `~/.hyper/auth.json` with `hyper-headless-cli` so signing in once
+ * authenticates both the local headless call client (`POST /v1/agent/join`)
+ * and `hyper-lite`'s canonical `/mcp` endpoint.
  */
-export declare const DEFAULT_HYPER_API_URL = "https://api.hyper.video";
+export declare const DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video";
 export declare const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 export declare const AGENT_OAUTH_SCOPES = "workspaces:read meetings:read meetings:write";
 export interface StoredHyperAuth {
@@ -28,26 +27,22 @@ export interface DeviceLoginStart {
     readonly intervalSeconds: number;
     readonly expiresInSeconds: number;
 }
-export interface ZeroArgJoinOptions {
-    readonly agentName: string;
-    readonly vendor?: "claude" | "openai" | "gemini" | "unknown";
-    readonly cwd?: string;
-    readonly hostname?: string;
-    readonly meetingCode?: string;
-    readonly apiUrl?: string;
-    readonly authPath?: string;
-    readonly signal?: AbortSignal;
-    readonly onStatus?: (message: string) => void;
-}
-export interface ApprovedCallJoin {
-    readonly url: string;
-    readonly token: string;
-    readonly meetingName?: string;
-    readonly meetingCode?: string;
+export interface ActiveCallSession {
+    readonly sessionId: string;
+    readonly meetingCode: string;
+    readonly meetingName: string;
 }
 export declare function defaultAuthFilePath(): string;
+export declare function normalizeOrigin(raw: string): string;
 export declare function loadStoredAuth(authPath?: string): StoredHyperAuth | null;
 export declare function saveStoredAuth(auth: StoredHyperAuth, authPath?: string): void;
+export declare function resolveHyperAccessToken(options?: {
+    readonly apiUrl?: string;
+    readonly authPath?: string;
+}): {
+    readonly apiUrl: string;
+    readonly accessToken: string;
+} | null;
 export declare function discoverAuthOrigin(apiUrl: string): Promise<string>;
 export declare function startDeviceLogin(options?: {
     readonly apiUrl?: string;
@@ -58,4 +53,9 @@ export declare function pollDeviceLogin(start: DeviceLoginStart, options?: {
     readonly authPath?: string;
     readonly signal?: AbortSignal;
 }): Promise<StoredHyperAuth>;
-export declare function requestZeroArgCallJoin(options: ZeroArgJoinOptions): Promise<ApprovedCallJoin>;
+/** Lists active Hyper calls the signed-in user is currently participating in. */
+export declare function listActiveCallSessions(options?: {
+    readonly apiUrl?: string;
+    readonly meetingCode?: string;
+    readonly authPath?: string;
+}): Promise<readonly ActiveCallSession[]>;

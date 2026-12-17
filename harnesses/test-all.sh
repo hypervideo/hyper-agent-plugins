@@ -3,9 +3,19 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TSC="$ROOT/node_modules/.bin/tsc"
+if [ ! -x "$TSC" ]; then
+  TSC="$(command -v tsc)"
+fi
 
 echo "==> 1/7 @hypervideo/agent-bridge"
 (cd "$ROOT/harnesses/agent-bridge" && "$TSC" -p tsconfig.build.json && chmod +x dist/cli.js && "$TSC" -p tsconfig.json --noEmit && bun test tests)
+
+echo "==> Bundling vendored agent-bridge-cli.mjs for standalone harnesses"
+for target in claude-code antigravity codex; do
+  mkdir -p "$ROOT/harnesses/$target/vendor"
+  bun build "$ROOT/harnesses/agent-bridge/dist/cli.js" --target=node --outfile="$ROOT/harnesses/$target/vendor/agent-bridge-cli.mjs" >/dev/null
+  chmod +x "$ROOT/harnesses/$target/vendor/agent-bridge-cli.mjs"
+done
 
 echo "==> 2/7 OpenCode (@hypervideo/opencode-plugin)"
 (cd "$ROOT/harnesses/opencode" && "$TSC" -p tsconfig.build.json && "$TSC" -p tsconfig.json --noEmit && bun test tests)

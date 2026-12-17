@@ -1,18 +1,17 @@
 /**
- * Zero-dependency OAuth Device Flow (`hyper login`) and zero-arg call join
- * client for Hyper Agent Plugins.
+ * Zero-dependency OAuth Device Flow (`hyper-agent login`) and active session
+ * discovery for Hyper Agent Plugins.
  *
- * Uses Hyper's existing RFC 8628 MCP OAuth Device Authorization server
- * (`/.well-known/oauth-protected-resource/mcp` -> `/v1/auth/mcp/device/code`
- * -> `/v1/auth/mcp/token`) and `/v1/agent/join-requests` for 1-click in-call
- * approval without copying any pairing hash.
+ * Shares `~/.hyper/auth.json` with `hyper-headless-cli` so signing in once
+ * authenticates both the local headless call client (`POST /v1/agent/join`)
+ * and `hyper-lite`'s canonical `/mcp` endpoint.
  */
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir, hostname as osHostname } from "node:os";
+import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
-export const DEFAULT_HYPER_API_URL = "https://api.hyper.video";
+export const DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video";
 export const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 export const AGENT_OAUTH_SCOPES = "workspaces:read meetings:read meetings:write";
 
@@ -36,30 +35,17 @@ export interface DeviceLoginStart {
   readonly expiresInSeconds: number;
 }
 
-export interface ZeroArgJoinOptions {
-  readonly agentName: string;
-  readonly vendor?: "claude" | "openai" | "gemini" | "unknown";
-  readonly cwd?: string;
-  readonly hostname?: string;
-  readonly meetingCode?: string;
-  readonly apiUrl?: string;
-  readonly authPath?: string;
-  readonly signal?: AbortSignal;
-  readonly onStatus?: (message: string) => void;
-}
-
-export interface ApprovedCallJoin {
-  readonly url: string;
-  readonly token: string;
-  readonly meetingName?: string;
-  readonly meetingCode?: string;
+export interface ActiveCallSession {
+  readonly sessionId: string;
+  readonly meetingCode: string;
+  readonly meetingName: string;
 }
 
 export function defaultAuthFilePath(): string {
   return process.env.HYPER_AUTH_FILE?.trim() || join(homedir(), ".hyper", "auth.json");
 }
 
-function normalizeOrigin(raw: string): string {
+export function normalizeOrigin(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
   const parsed = new URL(trimmed);
   return parsed.origin;
@@ -93,6 +79,26 @@ export function saveStoredAuth(
     encoding: "utf8",
     mode: 0o600,
   });
+}
+
+export function resolveHyperAccessToken(options?: {
+  readonly apiUrl?: string;
+  readonly authPath?: string;
+}): { readonly apiUrl: string; readonly accessToken: string } | null {
+  const stored = loadStoredAuth(options?.authPath);
+  const envToken = process.env.HYPER_ACCESS_TOKEN?.trim();
+  const accessToken = envToken || stored?.accessToken;
+  if (!accessToken) return null;
+  if (!envToken && stored && stored.expiresAtMs <= Date.now()) {
+    return null;
+  }
+  const apiUrl = normalizeOrigin(
+    options?.apiUrl ??
+      process.env.HYPER_API_URL ??
+      stored?.apiUrl ??
+      DEFAULT_HYPER_API_URL,
+  );
+  return { apiUrl, accessToken };
 }
 
 export async function discoverAuthOrigin(apiUrl: string): Promise<string> {
@@ -285,114 +291,37 @@ export async function pollDeviceLogin(
   throw new Error("Device sign-in timed out before approval.");
 }
 
-export async function requestZeroArgCallJoin(
-  options: ZeroArgJoinOptions,
-): Promise<ApprovedCallJoin> {
-  const stored = loadStoredAuth(options.authPath);
-  const envToken = process.env.HYPER_ACCESS_TOKEN?.trim();
-  const accessToken = envToken || stored?.accessToken;
-  const apiUrl = normalizeOrigin(
-    options.apiUrl ??
-      process.env.HYPER_API_URL ??
-      stored?.apiUrl ??
-      DEFAULT_HYPER_API_URL,
-  );
-
-  if (!accessToken) {
+/** Lists active Hyper calls the signed-in user is currently participating in. */
+export async function listActiveCallSessions(options?: {
+  readonly apiUrl?: string;
+  readonly meetingCode?: string;
+  readonly authPath?: string;
+}): Promise<readonly ActiveCallSession[]> {
+  const creds = resolveHyperAccessToken(options);
+  if (!creds) {
     throw new Error(
-      "Not signed in to Hyper yet. Call `hyper_call_login` (or run `hyper-agent login`) once, or pass a one-time `hyper_link_v1...` pairing code.",
+      "Not signed in to Hyper yet. Call `hyper_call_login` (or run `hyper-headless-cli login`) first.",
     );
   }
-  if (!envToken && stored && stored.expiresAtMs <= Date.now()) {
-    throw new Error(
-      "Your Hyper sign-in expired. Call `hyper_call_login` (or run `hyper-agent login`) to refresh it.",
-    );
+  const url = new URL(`${creds.apiUrl}/v1/agent/sessions/active`);
+  if (options?.meetingCode?.trim()) {
+    url.searchParams.set("meetingCode", options.meetingCode.trim());
   }
-
-  const createRes = await fetch(`${apiUrl}/v1/agent/join-requests`, {
-    method: "POST",
+  const res = await fetch(url, {
     headers: {
-      authorization: `Bearer ${accessToken}`,
-      "content-type": "application/json",
+      authorization: `Bearer ${creds.accessToken}`,
       accept: "application/json",
     },
-    body: JSON.stringify({
-      agentName: options.agentName,
-      ...(options.vendor ? { vendor: options.vendor } : {}),
-      ...(options.cwd ? { cwd: options.cwd } : {}),
-      hostname: options.hostname ?? osHostname(),
-      ...(options.meetingCode ? { meetingCode: options.meetingCode } : {}),
-    }),
   });
-  const created = (await createRes.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!createRes.ok) {
+  const json = (await res.json().catch(() => ({}))) as {
+    sessions?: ActiveCallSession[];
+    error?: string;
+    message?: string;
+  };
+  if (!res.ok) {
     throw new Error(
-      String(
-        created.error_description ??
-          created.error ??
-          `Could not request call join (${createRes.status})`,
-      ),
+      json.message ?? json.error ?? `Failed to list active sessions (${res.status})`,
     );
   }
-
-  const requestId = String(created.requestId ?? "");
-  const meetingName =
-    typeof created.meetingName === "string" ? created.meetingName : undefined;
-  const meetingCode =
-    typeof created.meetingCode === "string" ? created.meetingCode : undefined;
-  const expiresAtMs =
-    typeof created.expiresAtMs === "number"
-      ? created.expiresAtMs
-      : Date.now() + 90_000;
-
-  options.onStatus?.(
-    meetingName
-      ? `Waiting for your 1-click approval inside "${meetingName}"…`
-      : "Waiting for your 1-click approval inside your active Hyper call…",
-  );
-
-  while (Date.now() < expiresAtMs + 5_000) {
-    await sleep(1_000, options.signal);
-
-    const pollRes = await fetch(
-      `${apiUrl}/v1/agent/join-requests/${encodeURIComponent(requestId)}`,
-      {
-        headers: {
-          authorization: `Bearer ${accessToken}`,
-          accept: "application/json",
-        },
-      },
-    );
-    const poll = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!pollRes.ok) {
-      throw new Error(
-        String(
-          poll.error_description ??
-            poll.error ??
-            `Join approval poll failed (${pollRes.status})`,
-        ),
-      );
-    }
-
-    if (
-      poll.status === "approved" &&
-      typeof poll.url === "string" &&
-      typeof poll.token === "string"
-    ) {
-      return {
-        url: poll.url,
-        token: poll.token,
-        meetingName,
-        meetingCode,
-      };
-    }
-    if (poll.status === "denied") {
-      throw new Error("Join request was denied in the call.");
-    }
-    if (poll.status === "expired") {
-      throw new Error("Join request expired before it was approved in the call.");
-    }
-  }
-
-  throw new Error("Timed out waiting for approval in the Hyper call.");
+  return Array.isArray(json.sessions) ? json.sessions : [];
 }

@@ -1,20 +1,21 @@
 #!/usr/bin/env node
 /**
- * `hyper-codex` — Connect OpenAI Codex CLI to a live Hyper video call without `curl | sh`.
+ * `hyper-codex` — Connect OpenAI Codex CLI to a live Hyper video call via
+ * local `hyper-headless-cli` and `codex app-server`.
  *
  * Usage:
- *   hyper-codex connect [--approve ask|all|reject] [--cwd <dir>] [--model <id>] [--acp] <pairing-code>
+ *   hyper-codex connect [--approve ask|all|reject] [--cwd <dir>] [--model <id>] [--meeting <code>]
  */
 
-import { type ApproveMode, requestZeroArgCallJoin } from "@hypervideo/agent-bridge";
-import { connectCodexAcp, connectCodexAppServer } from "./app-server-bridge.js";
+import type { ApproveMode } from "@hypervideo/agent-bridge";
+import { connectCodexAppServer } from "./app-server-bridge.js";
 
 function usage(): string {
   return [
-    "hyper-codex — connect OpenAI Codex CLI to live Hyper video calls",
+    "hyper-codex — connect OpenAI Codex CLI to live Hyper video calls via hyper-headless-cli",
     "",
     "Usage:",
-    "  hyper-codex connect [--approve ask|all|reject] [--cwd <dir>] [--model <id>] [--acp] [pairing-code|url] [token]",
+    "  hyper-codex connect [--approve ask|all|reject] [--cwd <dir>] [--model <id>] [--meeting <code>] [--api <url>]",
   ].join("\n");
 }
 
@@ -31,10 +32,8 @@ async function main(argv: readonly string[]): Promise<number> {
   let approve: ApproveMode = "ask";
   let cwd = process.cwd();
   let model: string | undefined;
-  let urlFlag: string | undefined;
-  let tokenFlag: string | undefined;
-  let useAcp = false;
-  const positional: string[] = [];
+  let meetingCode: string | undefined;
+  let apiUrl: string | undefined;
 
   for (let i = 0; i < rest.length; i++) {
     const arg = rest[i]!;
@@ -54,42 +53,26 @@ async function main(argv: readonly string[]): Promise<number> {
       model = rest[++i];
     } else if (arg.startsWith("--model=")) {
       model = arg.slice("--model=".length);
-    } else if (arg === "--url") {
-      urlFlag = rest[++i];
-    } else if (arg.startsWith("--url=")) {
-      urlFlag = arg.slice("--url=".length);
-    } else if (arg === "--token") {
-      tokenFlag = rest[++i];
-    } else if (arg.startsWith("--token=")) {
-      tokenFlag = arg.slice("--token=".length);
-    } else if (arg === "--acp") {
-      useAcp = true;
-    } else {
-      positional.push(arg);
+    } else if (arg === "--meeting" || arg === "--meeting-code") {
+      meetingCode = rest[++i];
+    } else if (arg.startsWith("--meeting=")) {
+      meetingCode = arg.slice("--meeting=".length);
+    } else if (arg === "--api") {
+      apiUrl = rest[++i];
+    } else if (arg.startsWith("--api=")) {
+      apiUrl = arg.slice("--api=".length);
+    } else if (!meetingCode && !arg.startsWith("-")) {
+      meetingCode = arg;
     }
   }
 
-  let linkPrimary = urlFlag ?? positional[0];
-  let linkToken = tokenFlag ?? (urlFlag ? positional[0] : positional[1]);
-
-  if (!linkPrimary) {
-    const approved = await requestZeroArgCallJoin({
-      agentName: "Codex",
-      vendor: "openai",
-      cwd,
-      onStatus: (msg) => process.stderr.write(`[hyper-codex] ${msg}\n`),
-    });
-    linkPrimary = approved.url;
-    linkToken = approved.token;
-  }
-  const link = linkToken ? `${linkPrimary} ${linkToken}` : linkPrimary;
-  const envToken = tokenFlag ?? process.env.HYPER_AGENT_LINK_TOKEN;
-
-  if (useAcp) {
-    return await connectCodexAcp({ link, envToken, cwd, approve });
-  }
-
-  const running = await connectCodexAppServer({ link, envToken, cwd, approve, model });
+  const running = await connectCodexAppServer({
+    meetingCode,
+    apiUrl,
+    cwd,
+    approve,
+    model,
+  });
   process.on("SIGINT", () => running.close());
   process.on("SIGTERM", () => running.close());
   return await running.done;

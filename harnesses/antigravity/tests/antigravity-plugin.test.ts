@@ -7,20 +7,19 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { encodePairingCode } from "../../agent-bridge/src/pairing.js";
 import type { JsonRpcMessage } from "../../agent-bridge/src/protocol.js";
-import { MockGatewayServer } from "../../agent-bridge/tests/helpers/mock-gateway.js";
+import { MockHeadlessEnv } from "../../agent-bridge/tests/helpers/mock-headless-env.js";
 import { AntigravityConversationsClient } from "../src/conversations-bridge.js";
 
 const PLUGIN_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
 describe("Antigravity (agy) Hyper plugin", () => {
-  let gateway: MockGatewayServer | null = null;
+  let env: MockHeadlessEnv | null = null;
 
   afterEach(async () => {
-    if (gateway) {
-      await gateway.stop();
-      gateway = null;
+    if (env) {
+      await env.stop();
+      env = null;
     }
   });
 
@@ -44,9 +43,6 @@ describe("Antigravity (agy) Hyper plugin", () => {
 
     assert.ok(
       readFileSync(resolve(PLUGIN_ROOT, "rules/AGENTS.md"), "utf8").includes("hyper_call_reply"),
-    );
-    assert.ok(
-      readFileSync(resolve(PLUGIN_ROOT, "skills/hyper-call/SKILL.md"), "utf8").includes("agy acp"),
     );
   });
 
@@ -93,13 +89,13 @@ describe("Antigravity (agy) Hyper plugin", () => {
     }
   });
 
-  it("spawns scripts/mcp-server.mjs over stdio with Antigravity identity", async () => {
-    gateway = new MockGatewayServer({ expectedToken: "tok-agy" });
-    const url = await gateway.start();
-    const code = encodePairingCode({ url, token: "tok-agy" });
+  it("spawns scripts/mcp-server.mjs over stdio with Antigravity identity via hyper-headless-cli", async () => {
+    env = new MockHeadlessEnv();
+    await env.start();
 
     const child = spawn(process.execPath, [resolve(PLUGIN_ROOT, "scripts/mcp-server.mjs")], {
       stdio: ["pipe", "pipe", "pipe"],
+      env: env.env,
     });
 
     const messages: JsonRpcMessage[] = [];
@@ -139,31 +135,19 @@ describe("Antigravity (agy) Hyper plugin", () => {
 
     try {
       await rpc(1, "initialize", { protocolVersion: "2024-11-05", capabilities: {} });
-      const connPromise = gateway.waitForConnection();
-      const joinPromise = rpc(2, "tools/call", {
+      const joinRes = await rpc(2, "tools/call", {
         name: "hyper_call_join",
-        arguments: { link: code },
+        arguments: {},
       });
-      const conn = await connPromise;
-      const hello = await conn.waitForFrame((f) => f.channel === "hello");
-      assert.equal(hello.channel === "hello" ? hello.data.agent : "", "antigravity");
+      const conn = await env.waitForConnection();
+      assert.ok(conn.argv.includes("--name"));
+      assert.ok(conn.argv.includes("Antigravity"));
 
-      conn.sendFrame({
-        channel: "acp",
-        data: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } },
-      });
-      const initRes = await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 1);
-      assert.equal(
-        initRes.channel === "acp"
-          ? (initRes.data.result as { agentInfo: { title: string } }).agentInfo.title
-          : "",
-        "Antigravity",
-      );
-      conn.sendFrame({
-        channel: "acp",
-        data: { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: "/tmp" } },
-      });
-      await joinPromise;
+      const parsed = JSON.parse(
+        (joinRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as { connected: boolean; meetingName: string };
+      assert.equal(parsed.connected, true);
+      assert.equal(parsed.meetingName, "Test Standup");
     } finally {
       child.kill("SIGTERM");
     }

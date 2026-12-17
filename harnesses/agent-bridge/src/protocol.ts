@@ -1,32 +1,38 @@
 /**
- * Wire-exact TypeScript definitions for the Hyper agent gateway link protocol.
- *
- * Matches `worker/agent-connector/src/lib.rs` (`Frame`, `Hello`, `Approve`, `Exit`)
- * and the ACP v1 JSON-RPC messages exchanged by `worker/agent-participant/src/agent.rs`.
+ * Wire-exact TypeScript definitions for `hyper-headless-cli`'s NDJSON stdio
+ * bridge (`worker/headless-cli/src/bridge.rs` and `protocol.rs`) plus MCP
+ * JSON-RPC 2.0 helper types.
  */
 
-/** Link protocol version announced in `Hello`. */
-export const LINK_PROTOCOL_VERSION = 1 as const;
+export type AgentTileState = "idle" | "listening" | "working" | "ready";
 
-/** Sentinel stdio MCP server command rewritten by the connector relay. */
-export const MCP_RELAY_COMMAND = "hyper-agent" as const;
+export type ListenMode = "wakeWord" | "manual";
 
-/** Sentinel stdio MCP server args rewritten by the connector relay. */
-export const MCP_RELAY_ARGS = ["mcp"] as const;
+export type AgentTaskStatus = "running" | "queued" | "completed" | "failed";
 
-/** Permission approval policy advertised in `Hello`. */
+export interface AgentTask {
+  readonly id: string;
+  readonly title: string;
+  readonly status: AgentTaskStatus;
+  readonly asker?: string;
+  readonly currentStep?: string;
+  readonly summary?: string;
+}
+
+export type AcpToolStatus = "pending" | "in_progress" | "completed" | "failed";
+
+export type AcpToolKind =
+  | "read"
+  | "edit"
+  | "delete"
+  | "move"
+  | "search"
+  | "execute"
+  | "think"
+  | "fetch"
+  | "other";
+
 export type ApproveMode = "all" | "ask" | "reject";
-
-export interface HelloData {
-  readonly version: number;
-  readonly agent: string;
-  readonly approve: ApproveMode;
-  readonly cwd: string;
-}
-
-export interface ExitData {
-  readonly code: number | null;
-}
 
 export type JsonRpcId = string | number | null;
 
@@ -43,250 +49,148 @@ export interface JsonRpcMessage {
   };
 }
 
-/** One JSON frame carried over the gateway WebSocket (`wss://.../link`). */
-export type LinkFrame =
-  | { readonly channel: "hello"; readonly data: HelloData }
-  | { readonly channel: "acp"; readonly data: JsonRpcMessage }
-  | { readonly channel: "mcp"; readonly conn: number; readonly data: JsonRpcMessage }
-  | { readonly channel: "mcp-open"; readonly conn: number }
-  | { readonly channel: "mcp-close"; readonly conn: number }
-  | { readonly channel: "exit"; readonly data: ExitData };
-
-/** Tool call status values consumed by `worker/agent-participant/src/agent.rs`. */
-export type AcpToolStatus = "pending" | "in_progress" | "completed" | "failed";
-
-/** Tool call kinds accepted by ACP v1 (`agent-client-protocol`). */
-export type AcpToolKind =
-  | "read"
-  | "edit"
-  | "delete"
-  | "move"
-  | "search"
-  | "execute"
-  | "think"
-  | "fetch"
-  | "other";
-
-export type AcpStopReason =
-  | "end_turn"
-  | "max_tokens"
-  | "max_turn_requests"
-  | "refusal"
-  | "cancelled";
-
 export interface AgentIdentity {
-  /** Machine program name sent in `Hello.agent` (e.g. `"opencode"`, `"claude-code"`). */
+  /** Machine program name (e.g. `"opencode"`, `"claude-code"`, `"codex"`). */
   readonly program: string;
-  /** ACP `agentInfo.name` (used by `Identity::detect` for vendor/branding). */
+  /** Short agent identifier (e.g. `"claude-code"`). */
   readonly name: string;
-  /** Human-readable tile/wake-word title (e.g. `"OpenCode"`, `"Claude Code"`, `"Antigravity"`). */
+  /** Human-readable tile/wake-word display name (e.g. `"Claude Code"`, `"OpenCode"`). */
   readonly title: string;
   /** Semantic version string. */
   readonly version: string;
+  /** Optional extra wake-word aliases passed to `hyper-headless-cli --wake-name`. */
+  readonly wakeNames?: readonly string[];
 }
 
-export function makeHelloFrame(
-  agent: string,
-  approve: ApproveMode,
-  cwd: string,
-): Extract<LinkFrame, { readonly channel: "hello" }> {
-  return {
-    channel: "hello",
-    data: {
-      version: LINK_PROTOCOL_VERSION,
-      agent,
-      approve,
-      cwd,
-    },
-  };
-}
+/** NDJSON event emitted by `hyper-headless-cli join --stdio-bridge` on stdout. */
+export type BridgeEvent =
+  | {
+      readonly type: "ready";
+      readonly session_id: string;
+      readonly meeting_code: string;
+      readonly meeting_name: string;
+      readonly participant_id: string;
+      readonly owner_user_public_id: string;
+      readonly voice_enabled: boolean;
+      readonly wake_word_available: boolean;
+    }
+  | {
+      readonly type: "state";
+      readonly state: AgentTileState;
+      readonly listening: boolean;
+      readonly listen_mode: ListenMode;
+      readonly wake_word_available: boolean;
+      readonly name: string;
+      readonly summary?: string | null;
+      readonly tasks: readonly AgentTask[];
+    }
+  | {
+      readonly type: "task_received";
+      readonly task_id: string;
+      readonly speaker_id: string;
+      readonly speaker: string;
+      readonly request: string;
+      readonly recent_transcript: string;
+    }
+  | {
+      readonly type: "transcript";
+      readonly speaker_id: string;
+      readonly speaker: string;
+      readonly text: string;
+      readonly is_final: boolean;
+    }
+  | {
+      readonly type: "error";
+      readonly message: string;
+    }
+  | {
+      readonly type: "ended";
+      readonly reason: string;
+    };
 
-export function makeExitFrame(
-  code: number | null,
-): Extract<LinkFrame, { readonly channel: "exit" }> {
-  return {
-    channel: "exit",
-    data: { code },
-  };
-}
+/** NDJSON command written to `hyper-headless-cli join --stdio-bridge` stdin. */
+export type BridgeCommand =
+  | {
+      readonly type: "task_progress";
+      readonly task_id: string;
+      readonly step: string;
+    }
+  | {
+      readonly type: "task_reply";
+      readonly task_id: string;
+      readonly spoken_summary: string;
+      readonly tile_summary?: string;
+    }
+  | {
+      readonly type: "task_failed";
+      readonly task_id: string;
+      readonly error: string;
+    }
+  | {
+      readonly type: "say";
+      readonly text: string;
+    }
+  | {
+      readonly type: "set_name";
+      readonly name: string;
+      readonly wake_names?: readonly string[];
+    }
+  | {
+      readonly type: "leave";
+    };
 
-/** Parses one incoming JSON frame from the gateway WebSocket, or `null` if invalid. */
-export function parseLinkFrame(raw: string): LinkFrame | null {
+/** Parses one stdout NDJSON line from `hyper-headless-cli`, or returns `null` if invalid. */
+export function parseBridgeEvent(raw: string): BridgeEvent | null {
   const trimmed = raw.trim();
-  if (trimmed.length === 0) {
-    return null;
-  }
+  if (!trimmed) return null;
   let parsed: unknown;
   try {
     parsed = JSON.parse(trimmed);
   } catch {
     return null;
   }
-  if (typeof parsed !== "object" || parsed === null || !("channel" in parsed)) {
-    return null;
-  }
-  const record = parsed as Record<string, unknown>;
-  switch (record.channel) {
-    case "hello":
-    case "acp":
-    case "exit":
-      if (typeof record.data !== "object" || record.data === null) {
-        return null;
-      }
-      return parsed as LinkFrame;
-    case "mcp":
+  if (typeof parsed !== "object" || parsed === null) return null;
+  const obj = parsed as Record<string, unknown>;
+  switch (obj.type) {
+    case "ready":
       if (
-        typeof record.conn !== "number" ||
-        typeof record.data !== "object" ||
-        record.data === null
+        typeof obj.session_id !== "string" ||
+        typeof obj.meeting_code !== "string" ||
+        typeof obj.participant_id !== "string"
       ) {
         return null;
       }
-      return parsed as LinkFrame;
-    case "mcp-open":
-    case "mcp-close":
-      if (typeof record.conn !== "number") {
+      return parsed as BridgeEvent;
+    case "state":
+      if (typeof obj.state !== "string" || typeof obj.name !== "string") {
         return null;
       }
-      return parsed as LinkFrame;
+      return parsed as BridgeEvent;
+    case "task_received":
+      if (
+        typeof obj.task_id !== "string" ||
+        typeof obj.request !== "string" ||
+        typeof obj.speaker !== "string"
+      ) {
+        return null;
+      }
+      return parsed as BridgeEvent;
+    case "transcript":
+      if (typeof obj.text !== "string" || typeof obj.speaker !== "string") {
+        return null;
+      }
+      return parsed as BridgeEvent;
+    case "error":
+      if (typeof obj.message !== "string") return null;
+      return parsed as BridgeEvent;
+    case "ended":
+      if (typeof obj.reason !== "string") return null;
+      return parsed as BridgeEvent;
     default:
       return null;
   }
 }
 
-export function serializeLinkFrame(frame: LinkFrame): string {
-  return JSON.stringify(frame);
-}
-
-/** Extracts plain text from an ACP `session/prompt` `params.prompt` content block array. */
-export function extractPromptText(params: Record<string, unknown> | undefined): string {
-  const blocks = params?.prompt;
-  if (!Array.isArray(blocks)) {
-    return "";
-  }
-  const parts: string[] = [];
-  for (const block of blocks) {
-    if (
-      typeof block === "object" &&
-      block !== null &&
-      (block as Record<string, unknown>).type === "text" &&
-      typeof (block as Record<string, unknown>).text === "string"
-    ) {
-      parts.push((block as Record<string, unknown>).text as string);
-    }
-  }
-  return parts.join("\n");
-}
-
-/** Extracts plain text from an ACP `session/new` `params.systemPrompt` (or `_meta.systemPrompt`), if present. */
-export function extractSystemPrompt(params: Record<string, unknown> | undefined): string | null {
-  const meta =
-    typeof params?._meta === "object" && params._meta !== null
-      ? (params._meta as Record<string, unknown>)
-      : undefined;
-  const sp = params?.systemPrompt ?? meta?.systemPrompt;
-  if (typeof sp === "string") {
-    return sp.trim().length > 0 ? sp : null;
-  }
-  if (typeof sp !== "object" || sp === null) {
-    return null;
-  }
-  const obj = sp as Record<string, unknown>;
-  if (typeof obj.append === "string" && obj.append.trim().length > 0) {
-    return obj.append;
-  }
-  const content = obj.content;
-  if (typeof content === "string") {
-    return content;
-  }
-  if (!Array.isArray(content)) {
-    return null;
-  }
-  const parts: string[] = [];
-  for (const block of content) {
-    if (
-      typeof block === "object" &&
-      block !== null &&
-      typeof (block as Record<string, unknown>).text === "string"
-    ) {
-      parts.push((block as Record<string, unknown>).text as string);
-    }
-  }
-  return parts.length > 0 ? parts.join("\n") : null;
-}
-
-/** Builds an ACP `session/update` notification frame for an assistant text chunk. */
-export function makeAgentMessageChunkFrame(sessionId: string, text: string): LinkFrame {
-  return {
-    channel: "acp",
-    data: {
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId,
-        update: {
-          sessionUpdate: "agent_message_chunk",
-          content: {
-            type: "text",
-            text,
-          },
-        },
-      },
-    },
-  };
-}
-
-/** Builds an ACP `session/update` notification frame for starting a tool call. */
-export function makeToolCallFrame(
-  sessionId: string,
-  toolCallId: string,
-  title: string,
-  kind: AcpToolKind = "other",
-  status: AcpToolStatus = "in_progress",
-): LinkFrame {
-  return {
-    channel: "acp",
-    data: {
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId,
-        update: {
-          sessionUpdate: "tool_call",
-          toolCallId,
-          title,
-          kind,
-          status,
-        },
-      },
-    },
-  };
-}
-
-/** Builds an ACP `session/update` notification frame for updating a tool call's status. */
-export function makeToolCallUpdateFrame(
-  sessionId: string,
-  toolCallId: string,
-  status: AcpToolStatus,
-  title?: string,
-): LinkFrame {
-  const fields: Record<string, unknown> = { status };
-  if (title !== undefined) {
-    fields.title = title;
-  }
-  return {
-    channel: "acp",
-    data: {
-      jsonrpc: "2.0",
-      method: "session/update",
-      params: {
-        sessionId,
-        update: {
-          sessionUpdate: "tool_call_update",
-          toolCallId,
-          ...fields,
-        },
-      },
-    },
-  };
+export function serializeBridgeCommand(command: BridgeCommand): string {
+  return JSON.stringify(command);
 }

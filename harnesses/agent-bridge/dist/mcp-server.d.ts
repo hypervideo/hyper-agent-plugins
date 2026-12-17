@@ -4,28 +4,29 @@
  * Zero external dependencies — implements newline-delimited JSON-RPC 2.0 over
  * stdin/stdout per the MCP stdio transport specification.
  *
- * Supports two modes:
+ * Backed by `hyper-headless-cli join --stdio-bridge` (for local audio/media,
+ * canonical transcription wake-word, local duplex voice, and bidirectional
+ * Hyper Core agent tile signaling) + `hyper-lite`'s canonical `/mcp` server
+ * (for meeting chat, canvas, docs, and context tools).
+ *
+ * Supports three modes:
  *  - `"claude-channel"`: Declares `capabilities.experimental["claude/channel"]`
- *    and pushes incoming voice prompts directly into an active Claude Code
+ *    and pushes incoming voice requests directly into an active Claude Code
  *    session via `notifications/claude/channel`.
- *  - `"standard"`: Standard MCP server usable by Antigravity, Codex, or any MCP
- *    client, exposing `hyper_call_join`, `hyper_call_status`,
- *    `hyper_call_wait_for_request`, `hyper_call_reply`, `hyper_call_report_tool`,
- *    `hyper_call_tool`, `hyper_call_leave`, plus every dynamic `hyper-call` tool
- *    offered by the live meeting (e.g. `post_chat`, open-canvas tools).
+ *  - `"codex-queue"`: Queues incoming voice requests directly into the active
+ *    Codex thread via `codex queue --thread <id> --resume`.
+ *  - `"standard"`: Standard MCP server for Antigravity or any MCP host.
  */
 import type { Readable, Writable } from "node:stream";
-import type { AgentIdentity, ApproveMode } from "./protocol.js";
+import type { HyperLiteMcpClient } from "./hyper-mcp-client.js";
+import type { AgentIdentity } from "./protocol.js";
+import { type HyperCallSessionReadyInfo } from "./session.js";
 export type McpServerMode = "claude-channel" | "codex-queue" | "standard";
 export interface ResolvedCodexSession {
     readonly threadId: string;
     readonly cwd?: string;
     readonly codexHome?: string;
 }
-/**
- * Infers CODEX_HOME from env, from a plugin cache directory path
- * (`<CODEX_HOME>/plugins/cache/<marketplace>/<plugin>/<version>`), or `~/.codex`.
- */
 export declare function inferCodexHome(cwdHint?: string): string;
 export declare function resolveActiveCodexSession(cwd?: string, codexHomeHint?: string): ResolvedCodexSession | null;
 export interface HyperMcpServerOptions {
@@ -34,7 +35,11 @@ export interface HyperMcpServerOptions {
     readonly serverName?: string;
     readonly serverVersion?: string;
     readonly defaultCwd?: string;
-    readonly defaultApprove?: ApproveMode;
+    readonly cliBin?: string;
+    readonly cliCommand?: readonly string[];
+    readonly mcpClient?: HyperLiteMcpClient | null;
+    readonly authPath?: string;
+    readonly configPath?: string;
     readonly input?: Readable;
     readonly output?: Writable;
     readonly log?: (line: string) => void;
@@ -56,17 +61,15 @@ export declare class HyperMcpServer {
     constructor(options: HyperMcpServerOptions);
     start(): void;
     close(): void;
-    /** Programmatically join a call (useful for CLI auto-join or tests). */
-    joinCall(args: {
-        readonly link: string;
-        readonly token?: string;
+    joinCall(args?: {
+        readonly meetingCode?: string;
+        readonly sessionId?: string;
+        readonly displayName?: string;
+        readonly apiUrl?: string;
+        readonly configPath?: string;
+        readonly voiceProvider?: "openai-realtime" | "none";
         readonly cwd?: string;
-        readonly approve?: ApproveMode;
-    }): Promise<{
-        readonly sessionId: string | null;
-        readonly systemInstructions: string | null;
-        readonly meetingTools: readonly string[];
-    }>;
+    }): Promise<HyperCallSessionReadyInfo>;
     private handleIncomingTurn;
     private queueIntoCodexThread;
     private cleanupSession;

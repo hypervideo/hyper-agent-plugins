@@ -1,7 +1,7 @@
 {
   "name": "@hypervideo/agent-bridge",
-  "version": "0.1.0",
-  "description": "Zero-dependency TypeScript bridge, MCP/Channel server, and ACP connector linking coding-agent harnesses to live Hyper video calls",
+  "version": "0.2.0",
+  "description": "Zero-dependency TypeScript harness wrapper driving hyper-headless-cli and Hyper canonical MCP for live video calls",
   "license": "MPL-2.0",
   "repository": {
     "type": "git",
@@ -25,9 +25,17 @@
       "types": "./dist/protocol.d.ts",
       "default": "./dist/protocol.js"
     },
-    "./pairing": {
-      "types": "./dist/pairing.d.ts",
-      "default": "./dist/pairing.js"
+    "./auth": {
+      "types": "./dist/auth.d.ts",
+      "default": "./dist/auth.js"
+    },
+    "./headless-cli": {
+      "types": "./dist/headless-cli.d.ts",
+      "default": "./dist/headless-cli.js"
+    },
+    "./hyper-mcp-client": {
+      "types": "./dist/hyper-mcp-client.d.ts",
+      "default": "./dist/hyper-mcp-client.js"
     },
     "./session": {
       "types": "./dist/session.d.ts",
@@ -36,10 +44,6 @@
     "./mcp-server": {
       "types": "./dist/mcp-server.d.ts",
       "default": "./dist/mcp-server.js"
-    },
-    "./acp-relay": {
-      "types": "./dist/acp-relay.d.ts",
-      "default": "./dist/acp-relay.js"
     }
   },
   "scripts": {

@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
-import { encodePairingCode } from "../../agent-bridge/src/pairing.js";
-import { MockGatewayServer } from "../../agent-bridge/tests/helpers/mock-gateway.js";
-import hyperPiExtension, {
+import { HyperLiteMcpClient } from "../../agent-bridge/src/hyper-mcp-client.js";
+import { MockHeadlessEnv } from "../../agent-bridge/tests/helpers/mock-headless-env.js";
+import {
+  createHyperPiExtension,
   type PiEventPayload,
   type PiExtensionAPI,
   type PiExtensionContext,
@@ -10,19 +11,22 @@ import hyperPiExtension, {
 } from "../src/index.js";
 
 describe("@hypervideo/pi-hyper extension", () => {
-  let gateway: MockGatewayServer | null = null;
+  let env: MockHeadlessEnv | null = null;
 
   afterEach(async () => {
-    if (gateway) {
-      await gateway.stop();
-      gateway = null;
+    delete process.env.HYPER_TEST_CTRL_PORT;
+    delete process.env.HYPER_HEADLESS_CLI_BIN;
+    delete process.env.HYPER_API_URL;
+    delete process.env.HYPER_ACCESS_TOKEN;
+    if (env) {
+      await env.stop();
+      env = null;
     }
   });
 
-  it("handles /hyper join, updates TUI status/widget, drives sendUserMessage, streams tools, calls post_chat, and aborts on cancel", async () => {
+  it("handles /hyper join via hyper-headless-cli, updates TUI status, drives sendUserMessage, streams progress, and calls canonical /mcp", async () => {
     const chatLog: string[] = [];
-    gateway = new MockGatewayServer({
-      expectedToken: "tok-pi",
+    env = new MockHeadlessEnv({
       mcpTools: [
         {
           name: "post_chat",
@@ -35,8 +39,8 @@ describe("@hypervideo/pi-hyper extension", () => {
         },
       ],
     });
-    const url = await gateway.start();
-    const code = encodePairingCode({ url, token: "tok-pi" });
+    await env.start();
+    Object.assign(process.env, env.env);
 
     const listeners = new Map<
       string,
@@ -49,18 +53,15 @@ describe("@hypervideo/pi-hyper extension", () => {
     const tools = new Map<string, PiToolDefinition>();
     const sentMessages: string[] = [];
     const statuses: Array<string | undefined> = [];
-    let abortCount = 0;
 
     const ctx: PiExtensionContext = {
-      cwd: "/repo/pi-demo",
+      cwd: process.cwd(),
       ui: {
         setStatus: (_k, text) => statuses.push(text),
         setWidget: () => {},
         notify: () => {},
       },
-      abort: () => {
-        abortCount++;
-      },
+      abort: () => {},
     };
 
     const emit = async (event: string, payload: PiEventPayload) => {
@@ -82,43 +83,33 @@ describe("@hypervideo/pi-hyper extension", () => {
       },
     };
 
-    hyperPiExtension(api);
+    const extension = createHyperPiExtension({
+      cliCommand: env.cliCommand,
+      mcpClient: new HyperLiteMcpClient({
+        url: env.mcpUrl,
+        accessToken: "test-access-token",
+      }),
+    });
+    extension(api);
     assert.ok(commands.has("hyper"));
     assert.ok(tools.has("hyper_post_chat"));
 
-    // 1. Join via /hyper join <code>
-    const connPromise = gateway.waitForConnection();
-    const joinPromise = commands.get("hyper")!(`join ${code}`, ctx);
-    const conn = await connPromise;
-
-    conn.sendFrame({
-      channel: "acp",
-      data: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } },
-    });
-    await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 1);
-    conn.sendFrame({
-      channel: "acp",
-      data: { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: "/repo/pi-demo" } },
-    });
-    await joinPromise;
-
+    await commands.get("hyper")!("join", ctx);
+    const conn = await env.waitForConnection();
     assert.ok(statuses.some((s) => s?.includes("live")));
 
-    // 2. Native tool hyper_post_chat
     await tools
       .get("hyper_post_chat")!
       .execute("tc-1", { text: "Hello from Pi" }, undefined, undefined, ctx);
     assert.deepEqual(chatLog, ["Hello from Pi"]);
 
-    // 3. Spoken request -> sendUserMessage -> tool hooks -> agent_end reply
-    conn.sendFrame({
-      channel: "acp",
-      data: {
-        jsonrpc: "2.0",
-        id: 3,
-        method: "session/prompt",
-        params: { sessionId: "s1", prompt: [{ type: "text", text: "List open PRs" }] },
-      },
+    conn.emit({
+      type: "task_received",
+      task_id: "task-pi-1",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "List open PRs",
+      recent_transcript: "",
     });
     await new Promise((r) => setTimeout(r, 30));
     assert.equal(sentMessages.length, 1);
@@ -131,37 +122,14 @@ describe("@hypervideo/pi-hyper extension", () => {
     });
     await emit("agent_end", {});
 
-    const done = await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 3);
-    assert.equal(
-      done.channel === "acp" ? (done.data.result as { stopReason: string }).stopReason : "",
-      "end_turn",
-    );
+    const prog = await conn.waitForCommand((c) => c.type === "task_progress");
+    assert.ok(prog.type === "task_progress" && prog.step.includes("bash"));
 
-    // 4. session/cancel calls ctx.abort()
-    conn.sendFrame({
-      channel: "acp",
-      data: {
-        jsonrpc: "2.0",
-        id: 4,
-        method: "session/prompt",
-        params: { sessionId: "s1", prompt: [{ type: "text", text: "Long job" }] },
-      },
-    });
-    await new Promise((r) => setTimeout(r, 30));
-    conn.sendFrame({
-      channel: "acp",
-      data: { jsonrpc: "2.0", method: "session/cancel", params: { sessionId: "s1" } },
-    });
-    const cancelled = await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 4);
-    assert.equal(abortCount, 1);
-    assert.equal(
-      cancelled.channel === "acp"
-        ? (cancelled.data.result as { stopReason: string }).stopReason
-        : "",
-      "cancelled",
-    );
+    const reply = await conn.waitForCommand((c) => c.type === "task_reply");
+    assert.equal(reply.type === "task_reply" ? reply.spoken_summary : "", "There is 1 open PR.");
 
     await commands.get("hyper")!("leave", ctx);
+    await conn.waitForCommand((c) => c.type === "leave");
     assert.equal(statuses.at(-1), undefined);
   });
 });

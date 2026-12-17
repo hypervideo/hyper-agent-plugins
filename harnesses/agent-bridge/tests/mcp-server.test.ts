@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, it } from "node:test";
+import { HyperLiteMcpClient } from "../src/hyper-mcp-client.js";
 import { HyperMcpServer } from "../src/mcp-server.js";
-import { encodePairingCode } from "../src/pairing.js";
 import type { JsonRpcMessage } from "../src/protocol.js";
-import { MockGatewayServer } from "./helpers/mock-gateway.js";
+import { MockHeadlessEnv } from "./helpers/mock-headless-env.js";
 
-function createHarness(mode: "claude-channel" | "standard") {
+function createHarness(mode: "claude-channel" | "standard", env: MockHeadlessEnv) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const messages: JsonRpcMessage[] = [];
@@ -39,9 +39,14 @@ function createHarness(mode: "claude-channel" | "standard") {
     identity: {
       name: mode === "claude-channel" ? "claude-code" : "antigravity",
       title: mode === "claude-channel" ? "Claude Code" : "Antigravity",
-      version: "0.1.0",
+      version: "0.2.0",
       program: mode === "claude-channel" ? "claude" : "antigravity",
     },
+    cliCommand: env.cliCommand,
+    mcpClient: new HyperLiteMcpClient({
+      url: env.mcpUrl,
+      accessToken: "test-access-token",
+    }),
     input: stdin,
     output: stdout,
     log: () => {},
@@ -76,20 +81,23 @@ function createHarness(mode: "claude-channel" | "standard") {
   return { server, rpc, waitFor, messages };
 }
 
-describe("HyperMcpServer (Claude Channels & standard MCP modes)", () => {
-  let gateway: MockGatewayServer | null = null;
+describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headless-cli)", () => {
+  let env: MockHeadlessEnv | null = null;
 
   afterEach(async () => {
-    if (gateway) {
-      await gateway.stop();
-      gateway = null;
+    delete process.env.HYPER_TEST_CTRL_PORT;
+    delete process.env.HYPER_HEADLESS_CLI_BIN;
+    delete process.env.HYPER_API_URL;
+    delete process.env.HYPER_ACCESS_TOKEN;
+    if (env) {
+      await env.stop();
+      env = null;
     }
   });
 
-  it("claude-channel mode advertises claude/channel, pushes incoming prompts, proxies meeting tools, and completes reply", async () => {
+  it("claude-channel mode advertises claude/channel, pushes incoming tasks, proxies canonical /mcp tools, and completes reply", async () => {
     const posted: string[] = [];
-    gateway = new MockGatewayServer({
-      expectedToken: "tok-claude",
+    env = new MockHeadlessEnv({
       mcpTools: [
         {
           name: "post_chat",
@@ -102,120 +110,102 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes)", () => {
         },
       ],
     });
-    const url = await gateway.start();
-    const code = encodePairingCode({ url, token: "tok-claude" });
+    await env.start();
+    Object.assign(process.env, env.env);
 
-    const { server, rpc, waitFor } = createHarness("claude-channel");
+    const { server, rpc, waitFor } = createHarness("claude-channel", env);
 
     const init = await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
     const initCaps = (init.result as { capabilities: { experimental?: Record<string, unknown> } })
       .capabilities;
     assert.deepEqual(initCaps.experimental?.["claude/channel"], {});
 
-    const connPromise = gateway.waitForConnection();
-    const joinPromise = rpc("tools/call", { name: "hyper_call_join", arguments: { link: code } });
-    const conn = await connPromise;
-
-    conn.sendFrame({
-      channel: "acp",
-      data: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } },
-    });
-    await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 1);
-    conn.sendFrame({
-      channel: "acp",
-      data: { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: "/tmp" } },
-    });
-
-    const joinRes = await joinPromise;
+    const joinRes = await rpc("tools/call", { name: "hyper_call_join", arguments: {} });
     const joinResult = joinRes.result as {
       isError?: boolean;
       content: Array<{ text: string }>;
     };
     assert.equal(joinResult.isError, undefined);
-    assert.deepEqual(
-      (JSON.parse(joinResult.content[0]!.text) as { meetingTools: string[] }).meetingTools,
-      ["post_chat"],
-    );
+    const parsedJoin = JSON.parse(joinResult.content[0]!.text) as {
+      connected: boolean;
+      meetingTools: string[];
+    };
+    assert.equal(parsedJoin.connected, true);
+    assert.deepEqual(parsedJoin.meetingTools, ["post_chat"]);
 
+    const conn = await env.waitForConnection();
     const listed = await rpc("tools/list");
     const toolNames = (listed.result as { tools: Array<{ name: string }> }).tools.map(
       (t) => t.name,
     );
     assert.ok(toolNames.includes("post_chat"));
     assert.ok(toolNames.includes("hyper_call_reply"));
+    assert.ok(toolNames.includes("hyper_call_say"));
 
-    conn.sendFrame({
-      channel: "acp",
-      data: {
-        jsonrpc: "2.0",
-        id: 3,
-        method: "session/prompt",
-        params: { sessionId: "s1", prompt: [{ type: "text", text: "Drop a note in chat" }] },
-      },
+    conn.emit({
+      type: "task_received",
+      task_id: "task-1",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Drop a note in chat",
+      recent_transcript: "",
     });
 
     const channelNotif = await waitFor((m) => m.method === "notifications/claude/channel");
-    assert.equal(channelNotif.params?.content, "Drop a note in chat");
+    assert.ok(String(channelNotif.params?.content).includes("Drop a note in chat"));
     const turnId = (channelNotif.params?.meta as { turn_id?: string } | undefined)?.turn_id ?? "";
-    assert.ok(turnId.length > 0);
+    assert.equal(turnId, "task-1");
 
     await rpc("tools/call", { name: "post_chat", arguments: { text: "Hello from Claude plugin" } });
     await rpc("tools/call", {
       name: "hyper_call_report_tool",
       arguments: { turn_id: turnId, title: "Posted note", kind: "execute", status: "in_progress" },
     });
+    const prog = await conn.waitForCommand((c) => c.type === "task_progress");
+    assert.equal(prog.type === "task_progress" ? prog.step : "", "Posted note");
+
     await rpc("tools/call", {
       name: "hyper_call_reply",
-      arguments: { turn_id: turnId, answer: "Done, I posted a note in chat." },
+      arguments: {
+        turn_id: turnId,
+        answer: "Done, I posted a note in chat.",
+        tile_summary: "Note posted",
+      },
     });
-
-    const acpDone = await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 3);
-    assert.equal(
-      acpDone.channel === "acp" ? (acpDone.data.result as { stopReason: string }).stopReason : "",
-      "end_turn",
-    );
+    const reply = await conn.waitForCommand((c) => c.type === "task_reply");
+    assert.equal(reply.type === "task_reply" ? reply.spoken_summary : "", "Done, I posted a note in chat.");
+    assert.equal(reply.type === "task_reply" ? reply.tile_summary : "", "Note posted");
     assert.deepEqual(posted, ["Hello from Claude plugin"]);
 
     await rpc("tools/call", { name: "hyper_call_leave", arguments: {} });
+    await conn.waitForCommand((c) => c.type === "leave");
     server.close();
   });
 
-  it("standard MCP mode delivers prompts via hyper_call_wait_for_request", async () => {
-    gateway = new MockGatewayServer({ expectedToken: "tok-std" });
-    const url = await gateway.start();
-    const code = encodePairingCode({ url, token: "tok-std" });
+  it("standard MCP mode delivers tasks via hyper_call_wait_for_request", async () => {
+    env = new MockHeadlessEnv();
+    await env.start();
+    Object.assign(process.env, env.env);
 
-    const { server, rpc } = createHarness("standard");
+    const { server, rpc } = createHarness("standard", env);
     const init = await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
     const initCaps = (init.result as { capabilities: { experimental?: unknown } }).capabilities;
     assert.equal(initCaps.experimental, undefined);
 
-    const connPromise = gateway.waitForConnection();
-    const joinPromise = rpc("tools/call", { name: "hyper_call_join", arguments: { link: code } });
-    const conn = await connPromise;
-    conn.sendFrame({
-      channel: "acp",
-      data: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } },
-    });
-    await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 1);
-    conn.sendFrame({
-      channel: "acp",
-      data: { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: "/tmp" } },
-    });
-    await joinPromise;
+    await rpc("tools/call", { name: "hyper_call_join", arguments: {} });
+    const conn = await env.waitForConnection();
 
     const waitPromise = rpc("tools/call", {
       name: "hyper_call_wait_for_request",
       arguments: { timeout_ms: 5000 },
     });
-    conn.sendFrame({
-      channel: "acp",
-      data: {
-        jsonrpc: "2.0",
-        id: 10,
-        method: "session/prompt",
-        params: { sessionId: "s1", prompt: [{ type: "text", text: "Check git status" }] },
-      },
+    conn.emit({
+      type: "task_received",
+      task_id: "task-2",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Check git status",
+      recent_transcript: "",
     });
 
     const waitRes = await waitPromise;
@@ -223,18 +213,16 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes)", () => {
       (waitRes.result as { content: Array<{ text: string }> }).content[0]!.text,
     ) as { has_request: boolean; prompt: string; turn_id: string };
     assert.equal(payload.has_request, true);
-    assert.equal(payload.prompt, "Check git status");
+    assert.ok(payload.prompt.includes("Check git status"));
+    assert.equal(payload.turn_id, "task-2");
 
     await rpc("tools/call", {
       name: "hyper_call_reply",
       arguments: { turn_id: payload.turn_id, answer: "Working tree is clean." },
     });
 
-    const done = await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 10);
-    assert.equal(
-      done.channel === "acp" ? (done.data.result as { stopReason: string }).stopReason : "",
-      "end_turn",
-    );
+    const reply = await conn.waitForCommand((c) => c.type === "task_reply");
+    assert.equal(reply.type === "task_reply" ? reply.spoken_summary : "", "Working tree is clean.");
     server.close();
   });
 });

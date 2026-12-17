@@ -1,12 +1,11 @@
 /**
- * Antigravity local `ConversationService` Connect-HTTP client & Hyper call bridge.
+ * Antigravity local `ConversationService` Connect-HTTP client.
  *
  * Talks to the local Antigravity Language Server (`http://$ANTIGRAVITY_LS_ADDRESS`
  * with `Connect-Protocol-Version: 1` and `x-antigravity-csrf-token`) so Hyper
- * call sessions can create, tag, and track conversations cleanly alongside
- * either the plugin's MCP server or a headless `agy acp` bridge.
+ * call sessions driven by `hyper-headless-cli` can create, tag, and track
+ * conversations cleanly alongside the plugin's MCP server.
  */
-import { type AcpRelayOptions } from "@hypervideo/agent-bridge";
 export interface AntigravityLsConfig {
     /** Base address such as `"127.0.0.1:42123"` or `"http://127.0.0.1:42123"`. */
     readonly address: string;
@@ -42,10 +41,3 @@ export declare class AntigravityConversationsClient {
     }): Promise<AntigravityConversationSummary>;
     listConversations(): Promise<readonly AntigravityConversationSummary[]>;
 }
-/**
- * Convenience helper connecting `agy acp` to a live Hyper call with zero native binaries.
- */
-export declare function connectAntigravityAcp(options: Omit<AcpRelayOptions, "command" | "agentName"> & {
-    readonly agyBinary?: string;
-    readonly extraArgs?: readonly string[];
-}): Promise<number>;

@@ -1,17 +1,7 @@
 /**
- * Native bridge connecting Hyper Video Calls (`HyperCallSession`) directly onto
- * OpenAI Codex CLI's built-in JSON-RPC `codex app-server` subprocess.
- *
- * Protocol flow with `codex app-server` (JSON-RPC 2.0 over stdio):
- *   1. `initialize` + `initialized` notification
- *   2. `thread/start` with `cwd` + `approvalPolicy`
- *   3. On each Hyper spoken prompt: `turn/start` with `threadId` + text input
- *   4. Stream `item/started`, `item/completed`, and `item/agentMessage/delta`
- *      directly to the Hyper call's live activity card and voice update chunks
- *   5. Resolve turn on `turn/completed`, or interrupt immediately via
- *      `turn/interrupt` when a participant says "stop" (`session/cancel`)
- *
- * Also supports falling back to `codex-acp` via `runAcpRelay` when requested.
+ * Native bridge connecting Hyper Video Calls (`HyperCallSession` over
+ * `hyper-headless-cli`) directly onto OpenAI Codex CLI's built-in JSON-RPC
+ * `codex app-server` subprocess.
  */
 
 import { type ChildProcess, spawn } from "node:child_process";
@@ -20,19 +10,27 @@ import {
   type AcpToolKind,
   type ApproveMode,
   HyperCallSession,
+  type HyperLiteMcpClient,
   type JsonRpcMessage,
   type PromptTurnContext,
-  runAcpRelay,
 } from "@hypervideo/agent-bridge";
 
 export interface CodexAppServerBridgeOptions {
-  /** Pairing code (`hyper_link_v1...`), `hyper-agent://join?...`, or CLI snippet. */
-  readonly link: string;
-  readonly envToken?: string;
+  /** Optional meeting short code when participating in multiple active calls. */
+  readonly meetingCode?: string;
+  /** Optional specific meeting session ID. */
+  readonly sessionId?: string;
+  readonly apiUrl?: string;
   readonly cwd?: string;
   readonly approve?: ApproveMode;
   /** Command to spawn Codex app-server (defaults to `["codex", "app-server"]`). */
   readonly command?: readonly string[];
+  /** Override `hyper-headless-cli` binary path. */
+  readonly cliBin?: string;
+  /** Full custom command argv for `hyper-headless-cli` (used in tests). */
+  readonly cliCommand?: readonly string[];
+  /** Optional custom canonical MCP client (used in tests). */
+  readonly mcpClient?: HyperLiteMcpClient | null;
   /** Optional model override passed to `thread/start`. */
   readonly model?: string;
   readonly log?: (line: string) => void;
@@ -80,7 +78,7 @@ export interface RunningCodexBridge {
 }
 
 export async function connectCodexAppServer(
-  options: CodexAppServerBridgeOptions,
+  options: CodexAppServerBridgeOptions = {},
 ): Promise<RunningCodexBridge> {
   const cwd = options.cwd ?? process.cwd();
   const approve = options.approve ?? "ask";
@@ -178,7 +176,6 @@ export async function connectCodexAppServer(
       const delta = typeof params.delta === "string" ? params.delta : "";
       if (delta) {
         activeHyperTurn.textBuffer += delta;
-        activeHyperTurn.context.emitAnswer(delta);
       }
       return;
     }
@@ -205,7 +202,6 @@ export async function connectCodexAppServer(
     }
   };
 
-  // Handle server-initiated approval requests from codex app-server
   const handleServerRequest = (msg: JsonRpcMessage) => {
     if (msg.id === undefined) return;
     const decision = approve === "all" ? "accept" : "decline";
@@ -245,13 +241,11 @@ export async function connectCodexAppServer(
     }
   });
 
-  // 1. Initialize codex app-server
   await rpc("initialize", {
-    clientInfo: { name: "hyper-codex-plugin", version: "0.1.0" },
+    clientInfo: { name: "hyper-codex-plugin", version: "0.2.0" },
   });
   sendToCodex({ jsonrpc: "2.0", method: "initialized", params: {} });
 
-  // 2. Connect HyperCallSession
   let closed = false;
   let resolveDone!: (code: number) => void;
   const done = new Promise<number>((resolve) => {
@@ -276,36 +270,29 @@ export async function connectCodexAppServer(
   };
 
   const session = await HyperCallSession.connect({
-    link: options.link,
-    envToken: options.envToken ?? process.env.HYPER_AGENT_LINK_TOKEN,
     identity: {
       name: "codex",
       title: "Codex",
-      version: "0.1.0",
+      version: "0.2.0",
       program: "codex",
     },
+    meetingCode: options.meetingCode,
+    sessionId: options.sessionId,
+    apiUrl: options.apiUrl,
+    cliBin: options.cliBin,
+    cliCommand: options.cliCommand,
+    mcpClient: options.mcpClient,
     cwd,
-    approve,
-    onReady: async ({ systemInstructions }) => {
+    onReady: async () => {
       try {
         const res = (await rpc("thread/start", {
           cwd,
           approvalPolicy: mapApproveToCodexPolicy(approve),
           model: options.model,
-          developerInstructions: systemInstructions ?? undefined,
         })) as { thread?: { id?: string }; threadId?: string };
         threadId = res?.thread?.id ?? res?.threadId ?? null;
       } catch (err) {
         log(`Failed to start Codex thread: ${err instanceof Error ? err.message : String(err)}`);
-      }
-    },
-    onCancel: async () => {
-      if (threadId && activeTurnId) {
-        try {
-          await rpc("turn/interrupt", { threadId, turnId: activeTurnId });
-        } catch {
-          // Turn may have already completed.
-        }
       }
     },
     onPrompt: async (turn) => {
@@ -314,7 +301,7 @@ export async function connectCodexAppServer(
           cwd,
           approvalPolicy: mapApproveToCodexPolicy(approve),
           model: options.model,
-          developerInstructions: turn.systemInstructions ?? undefined,
+          developerInstructions: turn.systemInstructions,
         })) as { thread?: { id?: string }; threadId?: string };
         threadId = res?.thread?.id ?? res?.threadId ?? "default";
       }
@@ -360,12 +347,12 @@ export async function connectCodexAppServer(
 
   session.on("close", () => cleanup(0));
   child.on("exit", (code) => {
-    session.disconnect(code ?? 0);
+    session.disconnect();
     cleanup(code ?? 0);
   });
   child.on("error", (err) => {
     log(`codex app-server error: ${err.message}`);
-    session.disconnect(1);
+    session.disconnect();
     cleanup(1);
   });
 
@@ -373,26 +360,8 @@ export async function connectCodexAppServer(
     session,
     done,
     close: () => {
-      session.disconnect(0);
+      session.disconnect();
       cleanup(0);
     },
   };
-}
-
-/** Fallback helper connecting `codex-acp` directly without a native Rust binary. */
-export async function connectCodexAcp(options: {
-  readonly link: string;
-  readonly envToken?: string;
-  readonly cwd?: string;
-  readonly approve?: ApproveMode;
-  readonly binary?: string;
-}): Promise<number> {
-  return await runAcpRelay({
-    link: options.link,
-    envToken: options.envToken ?? process.env.HYPER_AGENT_LINK_TOKEN,
-    command: [options.binary ?? "codex-acp"],
-    agentName: "codex",
-    cwd: options.cwd,
-    approve: options.approve,
-  });
 }
