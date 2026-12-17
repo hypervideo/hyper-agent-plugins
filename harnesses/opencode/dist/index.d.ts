@@ -5,23 +5,31 @@
  *   { "plugin": ["@hypervideo/opencode-plugin"] }
  *
  * Usage inside OpenCode:
- *   /hyper join hyper_link_v1.<pairing-code>
+ *   /hyper login
+ *   /hyper join [meeting-code]
  *   /hyper status
  *   /hyper leave
  *
- * Connects the active OpenCode session directly to the Hyper call gateway over
- * WebSocket (`HyperCallSession`):
- *  - Serializes spoken prompts safely into `client.session.prompt(...)` so they
- *    never race with active tool executions
- *  - Cancels immediately via `client.session.abort(...)` when a participant
- *    says "stop"
+ * Drives local `hyper-headless-cli join --stdio-bridge` + `hyper-lite`'s
+ * canonical `/mcp` server via `HyperCallSession`:
+ *  - Serializes incoming spoken tasks safely into `client.session.prompt(...)`
  *  - Streams live `tool.execute.before` / `tool.execute.after` progress to the
- *    Hyper meeting activity card
- *  - Exposes `hyper_call_join`, `hyper_call_leave`, `hyper_call_status`,
- *    `hyper_post_chat`, and `hyper_call_tool` (open-canvas, transcript, etc.)
- *    as native OpenCode tools
+ *    Hyper agent tile task list
+ *  - Exposes `hyper_call_login`, `hyper_call_join`, `hyper_call_leave`,
+ *    `hyper_call_status`, `hyper_call_say`, and `hyper_call_tool` (canonical
+ *    Hyper MCP) as native OpenCode tools
  */
-import { type ApproveMode } from "@hypervideo/agent-bridge";
+import { type HyperLiteMcpClient } from "@hypervideo/agent-bridge";
+/** Minimal structural subset of Zod / `@opencode-ai/plugin`'s `tool.schema`. */
+export interface OpenCodeZodType {
+    optional(): OpenCodeZodType;
+    describe(description: string): OpenCodeZodType;
+}
+export interface OpenCodeZodSchema {
+    string(): OpenCodeZodType;
+    unknown(): OpenCodeZodType;
+    record(key: OpenCodeZodType, value: OpenCodeZodType): OpenCodeZodType;
+}
 /** Structural subset of `@opencode-ai/plugin`'s `PluginInput` so no runtime dep is required. */
 export interface OpenCodeSessionClient {
     create?: (input?: {
@@ -129,7 +137,11 @@ export interface OpenCodeHooks {
 }
 export interface HyperOpenCodePluginOptions {
     readonly title?: string;
-    readonly approve?: ApproveMode;
+    readonly cliBin?: string;
+    readonly cliCommand?: readonly string[];
+    readonly mcpClient?: HyperLiteMcpClient | null;
+    /** Optional Zod schema builder override (defaults to `@opencode-ai/plugin` `tool.schema` or `zod`). */
+    readonly schema?: OpenCodeZodSchema;
 }
 export declare function createHyperOpenCodePlugin(pluginOptions?: HyperOpenCodePluginOptions): (ctx: OpenCodePluginInput) => Promise<OpenCodeHooks>;
 export declare const HyperOpenCodePlugin: (ctx: OpenCodePluginInput) => Promise<OpenCodeHooks>;

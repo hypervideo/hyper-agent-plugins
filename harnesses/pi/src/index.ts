@@ -2,44 +2,25 @@
  * Native Pi Coding Agent extension for Hyper Video Calls (`@hypervideo/pi-hyper`).
  *
  * Install:
- *   pi install npm:@hypervideo/pi-hyper
+ *   pi install git:github.com/hypervideo/hyper-agent-plugins
  *
  * Usage inside Pi:
- *   /hyper join hyper_link_v1.<pairing-code>
+ *   /hyper login
+ *   /hyper join [meeting-code]
  *   /hyper status
  *   /hyper leave
  *
- * Integrates natively with Pi's ExtensionAPI:
- *  - Registers `/hyper` slash command + `hyper_call_join`, `hyper_call_leave`,
- *    `hyper_post_chat`, and `hyper_call_tool` (open-canvas, transcript, etc.)
- *  - Displays live connection state in Pi's TUI via `ctx.ui.setStatus` & `setWidget`
- *  - Feeds spoken call requests straight into Pi via `pi.sendUserMessage(...)`
- *  - Streams `tool_execution_start` / `tool_execution_end` live to the call tile
- *  - Aborts running turns immediately via `ctx.abort()` on spoken "stop"
+ * Drives local `hyper-headless-cli join --stdio-bridge` + `hyper-lite`'s
+ * canonical `/mcp` server via `HyperCallSession`.
  */
 
 import {
-  type AcpToolKind,
-  type ApproveMode,
   HyperCallSession,
+  type HyperLiteMcpClient,
   pollDeviceLogin,
   type PromptTurnContext,
-  requestZeroArgCallJoin,
   startDeviceLogin,
 } from "@hypervideo/agent-bridge";
-
-function isDirectLinkInput(raw: string): boolean {
-  const trimmed = raw.trim();
-  return (
-    trimmed.startsWith("hyper_link_v1.") ||
-    trimmed.startsWith("hyper-agent://") ||
-    trimmed.startsWith("ws://") ||
-    trimmed.startsWith("wss://") ||
-    trimmed.includes("HYPER_AGENT_LINK") ||
-    trimmed.includes("hyper_link_v1.") ||
-    trimmed.includes("wss://")
-  );
-}
 
 /** Structural subset of Pi's `ExtensionContext` / `ExtensionAPI` (zero runtime peer dep). */
 export interface PiUiContext {
@@ -107,17 +88,16 @@ export interface PiExtensionAPI {
   ) => void;
 }
 
-function classifyToolKind(toolName: string): AcpToolKind {
-  const lower = toolName.toLowerCase();
-  if (lower.includes("read")) return "read";
-  if (lower.includes("edit") || lower.includes("write")) return "edit";
-  if (lower.includes("grep") || lower.includes("find") || lower.includes("search")) return "search";
-  if (lower.includes("bash") || lower.includes("exec")) return "execute";
-  return "other";
+export interface HyperPiExtensionOptions {
+  readonly cliBin?: string;
+  readonly cliCommand?: readonly string[];
+  readonly mcpClient?: HyperLiteMcpClient | null;
+  /** Maximum time to wait for Pi to emit `agent_end` before failing the turn (default 300000ms). */
+  readonly turnTimeoutMs?: number;
 }
 
-function extractAssistantText(message: PiEventPayload["message"] | undefined): string {
-  if (!message || message.role !== "assistant") return "";
+function extractMessageText(message: PiEventPayload["message"] | undefined): string {
+  if (!message) return "";
   if (typeof message.content === "string") return message.content.trim();
   if (!Array.isArray(message.content)) return "";
   const chunks: string[] = [];
@@ -129,426 +109,572 @@ function extractAssistantText(message: PiEventPayload["message"] | undefined): s
   return chunks.join("\n").trim();
 }
 
-export default function hyperPiExtension(pi: PiExtensionAPI): void {
-  let session: HyperCallSession | null = null;
-  let latestCtx: PiExtensionContext | null = null;
-  let approveMode: ApproveMode = "ask";
-  let activeTurn: {
-    readonly context: PromptTurnContext;
-    readonly resolve: (answer: string) => void;
-    lastAssistantText: string;
-  } | null = null;
-  const inflightTools = new Map<string, string>();
-  let turnQueue: Promise<void> = Promise.resolve();
-  let meetingToolNames: string[] = [];
+function extractAssistantText(message: PiEventPayload["message"] | undefined): string {
+  if (!message || message.role !== "assistant") return "";
+  return extractMessageText(message);
+}
 
-  const updateUi = (phase: "off" | "connecting" | "ready" | "working", detail?: string) => {
-    const ui = latestCtx?.ui;
-    if (!ui) return;
-    if (phase === "off") {
-      ui.setStatus?.("hyper", undefined);
-      ui.setWidget?.("hyper", undefined);
-      return;
-    }
-    const badge =
-      phase === "working"
-        ? "● Hyper Call (working)"
-        : phase === "ready"
-          ? "● Hyper Call (live)"
-          : "○ Hyper Call (connecting)";
-    ui.setStatus?.("hyper", badge);
-    const widgetLines = [
-      `${badge}${meetingToolNames.length > 0 ? ` — ${meetingToolNames.length} meeting tools` : ""}`,
-    ];
-    if (detail) {
-      widgetLines.push(`  ${detail}`);
-    }
-    ui.setWidget?.("hyper", widgetLines);
-  };
+export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {}) {
+  return function hyperPiExtension(pi: PiExtensionAPI): void {
+    let session: HyperCallSession | null = null;
+    let latestCtx: PiExtensionContext | null = null;
+    let loginAbortController: AbortController | null = null;
+    let loginGeneration = 0;
+    let shutdown = false;
+    let agentBusy = false;
+    let joinGeneration = 0;
+    let joinQueue: Promise<unknown> = Promise.resolve();
+    let connectAbortController: AbortController | null = null;
+    let activeTurn: {
+      readonly context: PromptTurnContext;
+      readonly marker: string;
+      readonly resolve: (answer: string) => void;
+      readonly reject: (err: Error) => void;
+      readonly timer: ReturnType<typeof setTimeout>;
+      awaitingOwnRun: boolean;
+      lastAssistantText: string;
+    } | null = null;
+    let meetingToolNames: string[] = [];
 
-  const loginHyper = async (apiUrl: string | undefined, ctx: PiExtensionContext): Promise<string> => {
-    latestCtx = ctx;
-    const start = await startDeviceLogin({ apiUrl });
-    ctx.ui?.notify?.(
-      `Sign in to Hyper: ${start.verificationUriComplete} (code ${start.userCode})`,
-      "info",
-    );
-    void pollDeviceLogin(start)
-      .then((stored) => {
-        latestCtx?.ui?.notify?.(
-          `Signed in to ${stored.apiUrl}! Run /hyper join with no arguments.`,
-          "info",
-        );
-      })
-      .catch((err) => {
-        latestCtx?.ui?.notify?.(
-          `Hyper login failed: ${err instanceof Error ? err.message : String(err)}`,
-          "error",
-        );
-      });
-    return JSON.stringify({
-      signedIn: false,
-      userCode: start.userCode,
-      verificationUrl: start.verificationUriComplete,
-      message: `Open ${start.verificationUriComplete} in your browser and approve code ${start.userCode}. Once approved, run /hyper join with no arguments.`,
-    });
-  };
-
-  const joinCall = async (linkInput: string, ctx: PiExtensionContext): Promise<string> => {
-    latestCtx = ctx;
-    if (session) {
-      session.disconnect(0);
-      session = null;
-    }
-
-    updateUi("connecting");
-
-    const trimmedLink = linkInput.trim();
-    let resolvedLink = trimmedLink;
-    let resolvedToken = process.env.HYPER_AGENT_LINK_TOKEN;
-    let meetingName: string | undefined;
-
-    if (!trimmedLink || !isDirectLinkInput(trimmedLink)) {
-      try {
-        const approved = await requestZeroArgCallJoin({
-          agentName: "Pi",
-          vendor: "unknown",
-          cwd: ctx.cwd ?? process.cwd(),
-          meetingCode: trimmedLink || undefined,
-          onStatus: (msg) => {
-            updateUi("connecting", msg);
-            latestCtx?.ui?.notify?.(msg, "info");
-          },
-        });
-        resolvedLink = approved.url;
-        resolvedToken = approved.token;
-        meetingName = approved.meetingName;
-      } catch (err) {
-        updateUi("off");
-        throw err;
-      }
-    }
-
-    let resolveReady!: () => void;
-    const readyPromise = new Promise<void>((resolve) => {
-      resolveReady = resolve;
-    });
-
-    const nextSession = await HyperCallSession.connect({
-      link: resolvedLink,
-      envToken: resolvedToken,
-      identity: {
-        name: "pi",
-        title: "Pi",
-        version: "0.1.0",
-        program: "pi",
-      },
-      cwd: ctx.cwd ?? process.cwd(),
-      approve: approveMode,
-      onReady: ({ tools }) => {
-        meetingToolNames = tools.map((t) => t.name);
-        updateUi("ready");
-        latestCtx?.ui?.notify?.(
-          `Connected to Hyper call (${meetingToolNames.length} meeting tools ready)`,
-          "info",
-        );
-        resolveReady();
-      },
-      onCancel: () => {
-        latestCtx?.abort?.();
-        if (activeTurn) {
-          const current = activeTurn;
-          activeTurn = null;
-          current.resolve("");
-        }
-      },
-      onPrompt: (turn) => {
-        const run = turnQueue.then(
-          () =>
-            new Promise<{ answer?: string; stopReason: "end_turn" | "cancelled" }>((resolve) => {
-              if (turn.signal.aborted) {
-                resolve({ stopReason: "cancelled" });
-                return;
-              }
-              updateUi("working", `Request: ${turn.prompt.slice(0, 80)}`);
-              inflightTools.clear();
-
-              const finish = (answer: string) => {
-                for (const [, acpId] of inflightTools) {
-                  turn.emitToolUpdate(acpId, turn.signal.aborted ? "failed" : "completed");
-                }
-                inflightTools.clear();
-                updateUi("ready");
-                resolve(
-                  turn.signal.aborted
-                    ? { stopReason: "cancelled" }
-                    : { answer: answer || "Done.", stopReason: "end_turn" },
-                );
-              };
-
-              activeTurn = {
-                context: turn,
-                resolve: finish,
-                lastAssistantText: "",
-              };
-
-              turn.signal.addEventListener(
-                "abort",
-                () => {
-                  if (activeTurn?.context === turn) {
-                    activeTurn = null;
-                    finish("");
-                  }
-                },
-                { once: true },
-              );
-
-              const prefix = turn.systemInstructions
-                ? `[Hyper Call Context]\n${turn.systemInstructions}\n\n[Spoken Request]\n`
-                : "[Hyper Call Request]\n";
-              pi.sendUserMessage(`${prefix}${turn.prompt}`, { deliverAs: "steer" });
-            }),
-        );
-        turnQueue = run.then(
-          () => undefined,
-          () => undefined,
-        );
-        return run;
-      },
-    });
-
-    session = nextSession;
-    nextSession.on("close", (_code: number, reason: string) => {
-      if (session === nextSession) {
-        session = null;
-        activeTurn = null;
-        meetingToolNames = [];
-        updateUi("off");
-        latestCtx?.ui?.notify?.(`Disconnected from Hyper call (${reason || "ended"})`, "info");
-      }
-    });
-
-    await Promise.race([
-      readyPromise,
-      new Promise<void>((resolve) => {
-        const t = setTimeout(resolve, 3_000);
-        t.unref?.();
-      }),
-    ]);
-
-    return JSON.stringify({
-      connected: true,
-      ...(meetingName ? { meetingName } : {}),
-      phase: nextSession.phase,
-      sessionId: nextSession.currentSessionId,
-      meetingTools: meetingToolNames,
-    });
-  };
-
-  const leaveCall = (ctx?: PiExtensionContext): string => {
-    if (ctx) latestCtx = ctx;
-    if (!session) {
-      return JSON.stringify({ disconnected: false, message: "Not connected to a Hyper call." });
-    }
-    session.disconnect(0);
-    session = null;
-    activeTurn = null;
-    meetingToolNames = [];
-    updateUi("off");
-    latestCtx?.ui?.notify?.("Left Hyper call", "info");
-    return JSON.stringify({ disconnected: true });
-  };
-
-  // Lifecycle hooks
-  pi.on("tool_execution_start", (event, ctx) => {
-    latestCtx = ctx;
-    if (!activeTurn || !event.toolName) return;
-    const callId = event.toolCallId ?? `${event.toolName}-${Date.now()}`;
-    const acpId = activeTurn.context.emitToolStart(
-      `Running ${event.toolName}`,
-      classifyToolKind(event.toolName),
-      callId,
-    );
-    inflightTools.set(callId, acpId);
-    updateUi("working", `Running ${event.toolName}…`);
-  });
-
-  pi.on("tool_execution_end", (event, ctx) => {
-    latestCtx = ctx;
-    if (!activeTurn || !event.toolCallId) return;
-    const acpId = inflightTools.get(event.toolCallId);
-    if (acpId) {
-      inflightTools.delete(event.toolCallId);
-      activeTurn.context.emitToolUpdate(
-        acpId,
-        event.isError ? "failed" : "completed",
-        event.toolName ? `Finished ${event.toolName}` : undefined,
+    const enqueueJoinOp = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = joinQueue.then(fn, fn);
+      joinQueue = run.then(
+        () => undefined,
+        () => undefined,
       );
-    }
-  });
+      return run;
+    };
 
-  pi.on("message_end", (event, ctx) => {
-    latestCtx = ctx;
-    if (!activeTurn) return;
-    const text = extractAssistantText(event.message);
-    if (text) {
-      activeTurn.lastAssistantText = text;
-    }
-  });
-
-  pi.on("agent_end", (event, ctx) => {
-    latestCtx = ctx;
-    if (!activeTurn) return;
-    let finalText = activeTurn.lastAssistantText;
-    if (!finalText && Array.isArray(event.messages)) {
-      for (let i = event.messages.length - 1; i >= 0; i--) {
-        const text = extractAssistantText(event.messages[i]);
-        if (text) {
-          finalText = text;
-          break;
-        }
+    const cancelPendingLogin = () => {
+      loginGeneration += 1;
+      if (loginAbortController) {
+        loginAbortController.abort();
+        loginAbortController = null;
       }
-    }
-    const turn = activeTurn;
-    activeTurn = null;
-    turn.resolve(finalText);
-  });
+    };
 
-  pi.on("session_shutdown", () => {
-    if (session) {
-      session.disconnect(0);
-      session = null;
-    }
-  });
+    const clearActiveTurn = () => {
+      if (activeTurn) {
+        clearTimeout(activeTurn.timer);
+        activeTurn = null;
+      }
+    };
 
-  // Slash command: /hyper join | login | leave | status | approve
-  pi.registerCommand("hyper", {
-    description:
-      "Connect Pi to a live Hyper video call (/hyper join [code] | login [api-url] | status | leave)",
-    handler: async (args, ctx) => {
+    const updateUi = (phase: "off" | "connecting" | "ready" | "working", detail?: string) => {
+      const ui = latestCtx?.ui;
+      if (!ui) return;
+      if (phase === "off") {
+        ui.setStatus?.("hyper", undefined);
+        ui.setWidget?.("hyper", undefined);
+        return;
+      }
+      const badge =
+        phase === "working"
+          ? "● Hyper Call (working)"
+          : phase === "ready"
+            ? "● Hyper Call (live)"
+            : "○ Hyper Call (connecting)";
+      ui.setStatus?.("hyper", badge);
+      const widgetLines = [
+        `${badge}${meetingToolNames.length > 0 ? ` — ${meetingToolNames.length} MCP tools` : ""}`,
+      ];
+      if (detail) {
+        widgetLines.push(`  ${detail}`);
+      }
+      ui.setWidget?.("hyper", widgetLines);
+    };
+
+    const loginHyper = async (apiUrl: string | undefined, ctx: PiExtensionContext): Promise<string> => {
       latestCtx = ctx;
-      const trimmed = args.trim();
-      const [sub = "status", ...rest] = trimmed.split(/\s+/);
-      const tail = rest.join(" ").trim();
-
-      if (sub === "login") {
-        await loginHyper(tail || undefined, ctx);
-        return;
+      if (shutdown) {
+        throw new Error("Pi session is shutting down.");
       }
-
-      if (
-        sub === "join" ||
-        sub.startsWith("hyper_link_v1.") ||
-        sub.startsWith("hyper-agent://") ||
-        sub.startsWith("wss://")
-      ) {
-        const link = sub === "join" ? tail : trimmed;
-        await joinCall(link, ctx);
-        return;
+      cancelPendingLogin();
+      const gen = ++loginGeneration;
+      const start = await startDeviceLogin({ apiUrl });
+      if (shutdown || gen !== loginGeneration) {
+        throw new Error("Hyper login was cancelled or superseded.");
       }
-
-      if (sub === "leave" || sub === "disconnect") {
-        leaveCall(ctx);
-        return;
+      if (loginAbortController) {
+        loginAbortController.abort();
+        loginAbortController = null;
       }
-
-      if (sub === "approve" && (tail === "ask" || tail === "all" || tail === "reject")) {
-        approveMode = tail;
-        ctx.ui?.notify?.(`Hyper permission mode set to "${approveMode}"`, "info");
-        return;
-      }
-
+      const controller = new AbortController();
+      loginAbortController = controller;
       ctx.ui?.notify?.(
-        session && session.phase !== "closed"
-          ? `Hyper Call: ${session.phase} (${meetingToolNames.length} meeting tools)`
-          : "Hyper Call: not connected. Run `/hyper join <code>`.",
+        `Sign in to Hyper: ${start.verificationUriComplete} (code ${start.userCode})`,
         "info",
       );
-    },
-  });
+      void pollDeviceLogin(start, { signal: controller.signal })
+        .then((stored) => {
+          if (loginAbortController === controller) {
+            loginAbortController = null;
+          }
+          if (shutdown || gen !== loginGeneration || controller.signal.aborted) {
+            return;
+          }
+          latestCtx?.ui?.notify?.(
+            `Signed in to ${stored.apiUrl}! Run /hyper join with no arguments.`,
+            "info",
+          );
+        })
+        .catch((err) => {
+          if (loginAbortController === controller) {
+            loginAbortController = null;
+          }
+          if (shutdown || gen !== loginGeneration || controller.signal.aborted) {
+            return;
+          }
+          latestCtx?.ui?.notify?.(
+            `Hyper login failed: ${err instanceof Error ? err.message : String(err)}`,
+            "error",
+          );
+        });
+      return JSON.stringify({
+        signedIn: false,
+        userCode: start.userCode,
+        verificationUrl: start.verificationUriComplete,
+        message: `Open ${start.verificationUriComplete} in your browser and approve code ${start.userCode}. Once approved, run /hyper join with no arguments.`,
+      });
+    };
 
-  // Native tools for autonomous use inside Pi
-  pi.registerTool({
-    name: "hyper_call_login",
-    label: "Hyper Call Login",
-    description:
-      "Sign in to your Hyper account once (RFC 8628 device flow) so `/hyper join` works with zero arguments and 1-click in-call approval.",
-    parameters: {
-      type: "object",
-      properties: { api_url: { type: "string" } },
-    },
-    execute: async (_id, params, _signal, _onUpdate, ctx) => {
-      const apiUrl = typeof params.api_url === "string" ? params.api_url : undefined;
-      const res = await loginHyper(apiUrl, ctx);
-      return { content: [{ type: "text", text: res }] };
-    },
-  });
-
-  pi.registerTool({
-    name: "hyper_call_join",
-    label: "Hyper Call Join",
-    description:
-      "Connect Pi to your live Hyper video call. Call with NO arguments (if signed in) for 1-click approval inside the call, or pass a pairing code (`hyper_link_v1...`).",
-    parameters: {
-      type: "object",
-      properties: { link: { type: "string" } },
-    },
-    execute: async (_id, params, _signal, _onUpdate, ctx) => {
-      const res = await joinCall(typeof params.link === "string" ? params.link : "", ctx);
-      return { content: [{ type: "text", text: res }] };
-    },
-  });
-
-  pi.registerTool({
-    name: "hyper_call_leave",
-    label: "Hyper Call Leave",
-    description: "Disconnect Pi from the current Hyper video call.",
-    parameters: { type: "object", properties: {} },
-    execute: async (_id, _params, _signal, _onUpdate, ctx) => ({
-      content: [{ type: "text", text: leaveCall(ctx) }],
-    }),
-  });
-
-  pi.registerTool({
-    name: "hyper_post_chat",
-    label: "Hyper Post Chat",
-    description: "Post a message into the connected Hyper call's meeting chat.",
-    parameters: {
-      type: "object",
-      properties: { text: { type: "string" } },
-      required: ["text"],
-    },
-    execute: async (_id, params) => {
-      if (!session || session.phase === "closed") {
-        throw new Error("Not connected to a Hyper call.");
+    const joinCallSerialized = async (
+      gen: number,
+      meetingArg: string,
+      ctx: PiExtensionContext,
+    ): Promise<string> => {
+      latestCtx = ctx;
+      if (shutdown || gen !== joinGeneration) {
+        throw new Error("Hyper call join was cancelled or superseded.");
       }
-      const res = await session.callMeetingTool("post_chat", { text: String(params.text ?? "") });
-      return { content: [{ type: "text", text: JSON.stringify(res) }] };
-    },
-  });
-
-  pi.registerTool({
-    name: "hyper_call_tool",
-    label: "Hyper Call Tool",
-    description:
-      "Invoke any live Hyper meeting tool by name (`post_chat`, `hyper_get_open_canvas`, `hyper_use_canvas_tool`, etc.).",
-    parameters: {
-      type: "object",
-      properties: {
-        name: { type: "string" },
-        arguments: { type: "object" },
-      },
-      required: ["name"],
-    },
-    execute: async (_id, params) => {
-      if (!session || session.phase === "closed") {
-        throw new Error("Not connected to a Hyper call.");
+      if (session) {
+        const prev = session;
+        session = null;
+        await prev.disconnect();
+        clearActiveTurn();
       }
-      const res = await session.callMeetingTool(
-        String(params.name ?? ""),
-        (params.arguments as Record<string, unknown> | undefined) ?? {},
+      if (shutdown || gen !== joinGeneration) {
+        throw new Error("Hyper call join was cancelled or superseded.");
+      }
+
+      updateUi("connecting");
+
+      const connectController = new AbortController();
+      connectAbortController = connectController;
+      let attachedSession: HyperCallSession | null = null;
+      let closedBeforeAttachReason: string | null = null;
+
+      const handleSessionClose = (reason: string) => {
+        if (attachedSession && session === attachedSession) {
+          session = null;
+          clearActiveTurn();
+          meetingToolNames = [];
+          updateUi("off");
+          if (!shutdown) {
+            latestCtx?.ui?.notify?.(`Disconnected from Hyper call (${reason || "ended"})`, "info");
+          }
+        }
+      };
+
+      try {
+        let nextSession: HyperCallSession;
+        try {
+          nextSession = await HyperCallSession.connect({
+            identity: {
+              name: "pi",
+              title: "Pi",
+              version: "0.2.0",
+            },
+            meetingCode: meetingArg.trim() || undefined,
+            cliBin: extOptions.cliBin,
+            cliCommand: extOptions.cliCommand,
+            mcpClient: extOptions.mcpClient,
+            cwd: ctx.cwd ?? process.cwd(),
+            serializePrompts: true,
+            signal: connectController.signal,
+            onReady: (info) => {
+              if (shutdown || gen !== joinGeneration) return;
+              meetingToolNames = info.tools.map((t) => t.name);
+              updateUi("ready");
+              latestCtx?.ui?.notify?.(
+                `Connected to ${info.meetingName || info.meetingCode} (${meetingToolNames.length} MCP tools ready)`,
+                "info",
+              );
+            },
+            onClose: (_code: number, reason: string) => {
+              if (attachedSession) {
+                handleSessionClose(reason);
+              } else {
+                closedBeforeAttachReason = reason;
+              }
+            },
+            onPrompt: (turn) =>
+              new Promise<{ answer?: string; stopReason: "end_turn" | "cancelled" }>(
+                (resolve, reject) => {
+                  if (turn.signal.aborted) {
+                    resolve({ stopReason: "cancelled" });
+                    return;
+                  }
+                  updateUi("working", `Request: ${turn.prompt.slice(0, 80)}`);
+
+                  const isSessionLive = () =>
+                    !shutdown &&
+                    gen === joinGeneration &&
+                    closedBeforeAttachReason === null &&
+                    (attachedSession === null ||
+                      (session === attachedSession && attachedSession.phase !== "closed"));
+
+                  let settled = false;
+                  const finish = (answer: string) => {
+                    if (settled) return;
+                    settled = true;
+                    if (activeTurn?.context === turn) {
+                      clearActiveTurn();
+                    }
+                    updateUi(isSessionLive() ? "ready" : "off");
+                    resolve(
+                      turn.signal.aborted
+                        ? { stopReason: "cancelled" }
+                        : { answer: answer || "Done.", stopReason: "end_turn" },
+                    );
+                  };
+
+                  const fail = (err: Error) => {
+                    if (settled) return;
+                    settled = true;
+                    if (activeTurn?.context === turn) {
+                      clearActiveTurn();
+                    }
+                    updateUi(isSessionLive() ? "ready" : "off");
+                    reject(err);
+                  };
+
+                  const timeoutMs = extOptions.turnTimeoutMs ?? 300_000;
+                  const timer = setTimeout(() => {
+                    fail(new Error(`Timed out waiting for Pi response (${timeoutMs}ms)`));
+                    try {
+                      latestCtx?.abort?.();
+                    } catch {
+                      // Best-effort abort on timeout.
+                    }
+                  }, timeoutMs);
+                  timer.unref?.();
+
+                  const marker = `[Hyper Call Task ${turn.taskId}]`;
+                  const wasAlreadyBusy = agentBusy || latestCtx?.isIdle?.() === false;
+                  activeTurn = {
+                    context: turn,
+                    marker,
+                    resolve: finish,
+                    reject: fail,
+                    timer,
+                    awaitingOwnRun: wasAlreadyBusy,
+                    lastAssistantText: "",
+                  };
+
+                  turn.signal.addEventListener(
+                    "abort",
+                    () => {
+                      if (activeTurn?.context === turn) {
+                        try {
+                          latestCtx?.abort?.();
+                        } catch {
+                          // Best-effort abort.
+                        }
+                        finish("");
+                      }
+                    },
+                    { once: true },
+                  );
+
+                  try {
+                    pi.sendUserMessage(
+                      `${marker}\n[Hyper Call Context]\n${turn.systemInstructions}\n\n[Spoken Request]\n${turn.prompt}`,
+                      { deliverAs: "steer" },
+                    );
+                  } catch (err) {
+                    fail(err instanceof Error ? err : new Error(String(err)));
+                  }
+                },
+              ),
+          });
+        } finally {
+          if (connectAbortController === connectController) {
+            connectAbortController = null;
+          }
+        }
+
+        if (shutdown || gen !== joinGeneration) {
+          await nextSession.disconnect();
+          throw new Error("Hyper call join was cancelled or superseded while connecting.");
+        }
+
+        if (closedBeforeAttachReason !== null || nextSession.phase === "closed") {
+          await nextSession.disconnect();
+          throw new Error(
+            `hyper-headless-cli exited while finalizing session (${closedBeforeAttachReason || "closed"})`,
+          );
+        }
+
+        session = nextSession;
+        attachedSession = nextSession;
+
+        const info = nextSession.readyInfo;
+        return JSON.stringify({
+          connected: true,
+          phase: nextSession.phase,
+          sessionId: info?.sessionId ?? null,
+          meetingCode: info?.meetingCode ?? null,
+          meetingName: info?.meetingName ?? null,
+          wakeWordAvailable: info?.wakeWordAvailable ?? false,
+          meetingTools: meetingToolNames,
+        });
+      } catch (err) {
+        if (!session) {
+          meetingToolNames = [];
+          updateUi("off");
+        }
+        throw err;
+      }
+    };
+
+    const joinCall = (meetingArg: string, ctx: PiExtensionContext): Promise<string> => {
+      const gen = ++joinGeneration;
+      connectAbortController?.abort();
+      return enqueueJoinOp(() => joinCallSerialized(gen, meetingArg, ctx));
+    };
+
+    const leaveCall = async (ctx?: PiExtensionContext): Promise<string> => {
+      if (ctx) latestCtx = ctx;
+      joinGeneration += 1;
+      connectAbortController?.abort();
+      return await enqueueJoinOp(async () => {
+        if (!session) {
+          return JSON.stringify({ disconnected: false, message: "Not connected to a Hyper call." });
+        }
+        const prev = session;
+        session = null;
+        meetingToolNames = [];
+        await prev.disconnect();
+        clearActiveTurn();
+        updateUi("off");
+        latestCtx?.ui?.notify?.("Left Hyper call", "info");
+        return JSON.stringify({ disconnected: true });
+      });
+    };
+
+    pi.on("agent_start", (_event, ctx) => {
+      latestCtx = ctx;
+      agentBusy = true;
+      if (activeTurn?.awaitingOwnRun) {
+        activeTurn.awaitingOwnRun = false;
+      }
+    });
+
+    pi.on("tool_execution_start", (event, ctx) => {
+      latestCtx = ctx;
+      if (!activeTurn || activeTurn.awaitingOwnRun || !event.toolName) return;
+      activeTurn.context.emitProgress(`Running ${event.toolName}`);
+      updateUi("working", `Running ${event.toolName}…`);
+    });
+
+    pi.on("tool_execution_end", (event, ctx) => {
+      latestCtx = ctx;
+      if (!activeTurn || activeTurn.awaitingOwnRun || !event.toolName) return;
+      activeTurn.context.emitProgress(
+        event.isError ? `Failed ${event.toolName}` : `Finished ${event.toolName}`,
       );
-      return { content: [{ type: "text", text: JSON.stringify(res) }] };
-    },
-  });
+    });
+
+    pi.on("message_start", (event, ctx) => {
+      latestCtx = ctx;
+      if (!activeTurn) return;
+      if (
+        event.message?.role === "user" &&
+        extractMessageText(event.message).includes(activeTurn.marker)
+      ) {
+        activeTurn.awaitingOwnRun = false;
+      }
+    });
+
+    pi.on("message_end", (event, ctx) => {
+      latestCtx = ctx;
+      if (!activeTurn) return;
+      if (
+        event.message?.role === "user" &&
+        extractMessageText(event.message).includes(activeTurn.marker)
+      ) {
+        activeTurn.awaitingOwnRun = false;
+        return;
+      }
+      if (activeTurn.awaitingOwnRun) return;
+      const text = extractAssistantText(event.message);
+      if (text) {
+        activeTurn.lastAssistantText = text;
+      }
+    });
+
+    pi.on("agent_end", (event, ctx) => {
+      latestCtx = ctx;
+      agentBusy = false;
+      if (!activeTurn) return;
+      let markerIdx = -1;
+      if (Array.isArray(event.messages)) {
+        for (let i = event.messages.length - 1; i >= 0; i--) {
+          const msg = event.messages[i];
+          if (msg?.role === "user" && extractMessageText(msg).includes(activeTurn.marker)) {
+            markerIdx = i;
+            break;
+          }
+        }
+      }
+      if (activeTurn.awaitingOwnRun) {
+        if (markerIdx < 0) {
+          // Ignore completion of an unrelated prior run; our queued turn runs next.
+          activeTurn.awaitingOwnRun = false;
+          return;
+        }
+        activeTurn.awaitingOwnRun = false;
+      }
+      let finalText = activeTurn.lastAssistantText;
+      if (!finalText && Array.isArray(event.messages)) {
+        const stopAfter = markerIdx >= 0 ? markerIdx : -1;
+        for (let i = event.messages.length - 1; i > stopAfter; i--) {
+          const text = extractAssistantText(event.messages[i]);
+          if (text) {
+            finalText = text;
+            break;
+          }
+        }
+      }
+      const turn = activeTurn;
+      clearActiveTurn();
+      turn.resolve(finalText);
+    });
+
+    pi.on("session_shutdown", async () => {
+      shutdown = true;
+      joinGeneration += 1;
+      connectAbortController?.abort();
+      cancelPendingLogin();
+      await enqueueJoinOp(async () => {
+        if (session) {
+          const prev = session;
+          session = null;
+          meetingToolNames = [];
+          await prev.disconnect();
+        }
+        clearActiveTurn();
+      });
+    });
+
+    pi.registerCommand("hyper", {
+      description:
+        "Connect Pi to a live Hyper video call (/hyper join [meeting-code] | login [api-url] | status | leave)",
+      handler: async (args, ctx) => {
+        latestCtx = ctx;
+        try {
+          const trimmed = args.trim();
+          const [sub = "status", ...rest] = trimmed.split(/\s+/);
+          const tail = rest.join(" ").trim();
+
+          if (sub === "login") {
+            await loginHyper(tail || undefined, ctx);
+            return;
+          }
+
+          if (sub === "join") {
+            await joinCall(tail, ctx);
+            return;
+          }
+
+          if (sub === "leave" || sub === "disconnect") {
+            await leaveCall(ctx);
+            return;
+          }
+
+          ctx.ui?.notify?.(
+            session && session.phase !== "closed"
+              ? `Hyper Call: ${session.phase} (${meetingToolNames.length} MCP tools)`
+              : "Hyper Call: not connected. Run `/hyper join`.",
+            "info",
+          );
+        } catch (err) {
+          ctx.ui?.notify?.(
+            `Hyper command failed: ${err instanceof Error ? err.message : String(err)}`,
+            "error",
+          );
+        }
+      },
+    });
+
+    pi.registerTool({
+      name: "hyper_call_login",
+      label: "Hyper Call Login",
+      description:
+        "Sign in to your Hyper account once (RFC 8628 device flow, saved to ~/.hyper/auth.json) so `/hyper join` works with zero arguments.",
+      parameters: {
+        type: "object",
+        properties: { api_url: { type: "string" } },
+      },
+      execute: async (_id, params, _signal, _onUpdate, ctx) => {
+        const apiUrl = typeof params.api_url === "string" ? params.api_url : undefined;
+        const res = await loginHyper(apiUrl, ctx);
+        return { content: [{ type: "text", text: res }] };
+      },
+    });
+
+    pi.registerTool({
+      name: "hyper_call_join",
+      label: "Hyper Call Join",
+      description:
+        "Join your live Hyper video call via `hyper-headless-cli`. Call with NO arguments to auto-join your active call, or pass `meeting_code`.",
+      parameters: {
+        type: "object",
+        properties: { meeting_code: { type: "string" } },
+      },
+      execute: async (_id, params, _signal, _onUpdate, ctx) => {
+        const meeting = typeof params.meeting_code === "string" ? params.meeting_code : "";
+        const res = await joinCall(meeting, ctx);
+        return { content: [{ type: "text", text: res }] };
+      },
+    });
+
+    pi.registerTool({
+      name: "hyper_call_leave",
+      label: "Hyper Call Leave",
+      description: "Disconnect Pi from the current Hyper video call.",
+      parameters: { type: "object", properties: {} },
+      execute: async (_id, _params, _signal, _onUpdate, ctx) => ({
+        content: [{ type: "text", text: await leaveCall(ctx) }],
+      }),
+    });
+
+    pi.registerTool({
+      name: "hyper_call_tool",
+      label: "Hyper Call Tool",
+      description:
+        "Invoke any canonical Hyper MCP tool by name (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces).",
+      parameters: {
+        type: "object",
+        properties: {
+          name: { type: "string" },
+          arguments: { type: "object" },
+        },
+        required: ["name"],
+      },
+      execute: async (_id, params) => {
+        if (!session || session.phase === "closed") {
+          throw new Error("Not connected to a Hyper call.");
+        }
+        const res = await session.callMeetingTool(
+          String(params.name ?? ""),
+          (params.arguments as Record<string, unknown> | undefined) ?? {},
+        );
+        return { content: [{ type: "text", text: JSON.stringify(res) }] };
+      },
+    });
+  };
 }
+
+export default createHyperPiExtension();

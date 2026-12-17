@@ -5,20 +5,19 @@ import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
-import { encodePairingCode } from "../../agent-bridge/src/pairing.js";
 import type { JsonRpcMessage } from "../../agent-bridge/src/protocol.js";
-import { MockGatewayServer } from "../../agent-bridge/tests/helpers/mock-gateway.js";
+import { MockHeadlessEnv } from "../../agent-bridge/tests/helpers/mock-headless-env.js";
 
 const PLUGIN_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 const REPO_ROOT = resolve(PLUGIN_ROOT, "../..");
 
 describe("Claude Code Hyper plugin", () => {
-  let gateway: MockGatewayServer | null = null;
+  let env: MockHeadlessEnv | null = null;
 
   afterEach(async () => {
-    if (gateway) {
-      await gateway.stop();
-      gateway = null;
+    if (env) {
+      await env.stop();
+      env = null;
     }
   });
 
@@ -41,7 +40,11 @@ describe("Claude Code Hyper plugin", () => {
 
     const joinCmd = readFileSync(resolve(PLUGIN_ROOT, "commands/join.md"), "utf8");
     assert.ok(joinCmd.includes("hyper_call_join"));
+    assert.ok(joinCmd.includes("mcp__plugin_hyper_hyper__hyper_call_join"));
     const skill = readFileSync(resolve(PLUGIN_ROOT, "skills/hyper-call/SKILL.md"), "utf8");
+    assert.ok(skill.includes("mcp__plugin_hyper_hyper__hyper_call_join"));
+    assert.ok(!skill.includes("post_chat"));
+    assert.ok(!skill.includes("hyper_get_open_canvas"));
     assert.ok(
       skill.includes("notifications/claude/channel") ||
         skill.includes("claude/channel") ||
@@ -49,13 +52,13 @@ describe("Claude Code Hyper plugin", () => {
     );
   });
 
-  it("spawns scripts/channel-server.mjs over stdio and completes a live channel turn", async () => {
-    gateway = new MockGatewayServer({ expectedToken: "tok-cc-spawn" });
-    const url = await gateway.start();
-    const code = encodePairingCode({ url, token: "tok-cc-spawn" });
+  it("spawns scripts/channel-server.mjs over stdio and completes a live channel turn via hyper-headless-cli", async () => {
+    env = new MockHeadlessEnv();
+    await env.start();
 
     const child = spawn(process.execPath, [resolve(PLUGIN_ROOT, "scripts/channel-server.mjs")], {
       stdio: ["pipe", "pipe", "pipe"],
+      env: env.env,
     });
 
     const messages: JsonRpcMessage[] = [];
@@ -109,45 +112,30 @@ describe("Claude Code Hyper plugin", () => {
         {},
       );
 
-      const connPromise = gateway.waitForConnection();
-      const joinPromise = rpc(2, "tools/call", {
-        name: "hyper_call_join",
-        arguments: { link: code },
-      });
-      const conn = await connPromise;
-      conn.sendFrame({
-        channel: "acp",
-        data: { jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1 } },
-      });
-      await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 1);
-      conn.sendFrame({
-        channel: "acp",
-        data: { jsonrpc: "2.0", id: 2, method: "session/new", params: { cwd: "/tmp" } },
-      });
-      await joinPromise;
+      await rpc(2, "tools/call", { name: "hyper_call_join", arguments: {} });
+      const conn = await env.waitForConnection();
 
-      conn.sendFrame({
-        channel: "acp",
-        data: {
-          jsonrpc: "2.0",
-          id: 3,
-          method: "session/prompt",
-          params: { sessionId: "s1", prompt: [{ type: "text", text: "What branch are we on?" }] },
-        },
+      conn.emit({
+        type: "task_received",
+        task_id: "task-cc-1",
+        speaker_id: "p_1",
+        speaker: "Robin",
+        request: "What branch are we on?",
+        recent_transcript: "",
       });
       const notif = await waitFor((m) => m.method === "notifications/claude/channel");
-      assert.equal(notif.params?.content, "What branch are we on?");
+      assert.ok(String(notif.params?.content).includes("What branch are we on?"));
       const turnId = (notif.params?.meta as { turn_id?: string } | undefined)?.turn_id ?? "";
-      assert.ok(turnId.length > 0);
+      assert.equal(turnId, "task-cc-1");
 
       await rpc(3, "tools/call", {
         name: "hyper_call_reply",
-        arguments: { turn_id: turnId, answer: "We are on robin/harness-plugins." },
+        arguments: { turn_id: turnId, answer: "We are on robin/headless-cli." },
       });
-      const done = await conn.waitForFrame((f) => f.channel === "acp" && f.data.id === 3);
+      const reply = await conn.waitForCommand((c) => c.type === "task_reply");
       assert.equal(
-        done.channel === "acp" ? (done.data.result as { stopReason: string }).stopReason : "",
-        "end_turn",
+        reply.type === "task_reply" ? reply.spoken_summary : "",
+        "We are on robin/headless-cli.",
       );
     } finally {
       child.kill("SIGTERM");

@@ -1,20 +1,31 @@
 /**
- * Zero-dependency OAuth Device Flow (`hyper login`) and zero-arg call join
- * client for Hyper Agent Plugins.
+ * Zero-dependency OAuth Device Flow (`hyper_call_login`) and active session
+ * discovery for Hyper Agent Plugins.
  *
- * Uses Hyper's existing RFC 8628 MCP OAuth Device Authorization server
- * (`/.well-known/oauth-protected-resource/mcp` -> `/v1/auth/mcp/device/code`
- * -> `/v1/auth/mcp/token`) and `/v1/agent/join-requests` for 1-click in-call
- * approval without copying any pairing hash.
+ * Shares `~/.hyper/auth.json` with `hyper-headless-cli` so signing in once
+ * authenticates both the local headless call client (`POST /v1/agent/join`)
+ * and `hyper-lite`'s canonical `/mcp` endpoint.
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { homedir, hostname as osHostname } from "node:os";
-import { dirname, join } from "node:path";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  existsSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
 
 export const DEFAULT_HYPER_API_URL = "https://api.hyper.video";
 export const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
-export const AGENT_OAUTH_SCOPES = "workspaces:read meetings:read meetings:write";
+export const AGENT_OAUTH_SCOPES =
+  "calendars:read content:read content:write meetings:read meetings:write workspace-members:read workspaces:read";
 
 export interface StoredHyperAuth {
   readonly apiUrl: string;
@@ -36,33 +47,46 @@ export interface DeviceLoginStart {
   readonly expiresInSeconds: number;
 }
 
-export interface ZeroArgJoinOptions {
-  readonly agentName: string;
-  readonly vendor?: "claude" | "openai" | "gemini" | "unknown";
-  readonly cwd?: string;
-  readonly hostname?: string;
-  readonly meetingCode?: string;
-  readonly apiUrl?: string;
-  readonly authPath?: string;
-  readonly signal?: AbortSignal;
-  readonly onStatus?: (message: string) => void;
-}
-
-export interface ApprovedCallJoin {
-  readonly url: string;
-  readonly token: string;
-  readonly meetingName?: string;
-  readonly meetingCode?: string;
+export interface ActiveCallSession {
+  readonly sessionId: string;
+  readonly meetingCode: string;
+  readonly meetingName: string;
 }
 
 export function defaultAuthFilePath(): string {
   return process.env.HYPER_AUTH_FILE?.trim() || join(homedir(), ".hyper", "auth.json");
 }
 
-function normalizeOrigin(raw: string): string {
+function nonEmpty(value: string | null | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return bare === "localhost" || bare === "127.0.0.1" || bare === "::1";
+}
+
+export function normalizeOrigin(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
-  const parsed = new URL(trimmed);
-  return parsed.origin;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid Hyper URL: ${JSON.stringify(raw)}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Hyper URL must not embed credentials: ${parsed.origin}`);
+  }
+  if (parsed.protocol === "https:") {
+    return parsed.origin;
+  }
+  if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
+    return parsed.origin;
+  }
+  throw new Error(
+    `Refusing insecure non-HTTPS Hyper URL "${parsed.origin}". Use https:// (plain http:// is only allowed for loopback hosts).`,
+  );
 }
 
 export function loadStoredAuth(authPath = defaultAuthFilePath()): StoredHyperAuth | null {
@@ -88,11 +112,74 @@ export function saveStoredAuth(
   auth: StoredHyperAuth,
   authPath = defaultAuthFilePath(),
 ): void {
-  mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
-  writeFileSync(authPath, `${JSON.stringify(auth, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  const absPath = resolve(authPath);
+  const dir = dirname(absPath);
+  const dirExisted = existsSync(dir);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dirName = basename(dir);
+  if (!dirExisted || dirName === ".hyper" || dirName === "hyper") {
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      // Best-effort tightening on newly created or Hyper-owned directories.
+    }
+  }
+
+  const tmpPath = join(dir, `.auth.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+  const payload = `${JSON.stringify(auth, null, 2)}\n`;
+  let fd: number | null = null;
+  try {
+    fd = openSync(tmpPath, "wx", 0o600);
+    writeSync(fd, payload, 0, "utf8");
+    closeSync(fd);
+    fd = null;
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, absPath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore unlink errors during cleanup.
+    }
+    throw err;
+  }
+}
+
+export function resolveHyperAccessToken(options?: {
+  readonly apiUrl?: string;
+  readonly authPath?: string;
+}): { readonly apiUrl: string; readonly accessToken: string } | null {
+  const explicitApiUrl = nonEmpty(options?.apiUrl) ?? nonEmpty(process.env.HYPER_API_URL);
+  const validatedExplicitOrigin = explicitApiUrl ? normalizeOrigin(explicitApiUrl) : undefined;
+  const stored = loadStoredAuth(options?.authPath);
+  const envToken = nonEmpty(process.env.HYPER_ACCESS_TOKEN);
+
+  if (envToken) {
+    const apiUrl =
+      validatedExplicitOrigin ??
+      (stored && nonEmpty(stored.apiUrl) ? normalizeOrigin(stored.apiUrl) : DEFAULT_HYPER_API_URL);
+    return { apiUrl, accessToken: envToken };
+  }
+
+  if (!stored || !nonEmpty(stored.accessToken) || stored.expiresAtMs <= Date.now()) {
+    return null;
+  }
+
+  const storedOrigin = normalizeOrigin(stored.apiUrl);
+  const targetOrigin = validatedExplicitOrigin ?? storedOrigin;
+  if (targetOrigin !== storedOrigin) {
+    throw new Error(
+      `Refusing to send stored Hyper credentials for ${storedOrigin} to different origin ${targetOrigin}. Run \`hyper_call_login({ api_url: "${targetOrigin}" })\` (or \`hyper-headless-cli login --api-url ${targetOrigin}\`) to authenticate for ${targetOrigin}.`,
+    );
+  }
+  return { apiUrl: targetOrigin, accessToken: stored.accessToken };
 }
 
 export async function discoverAuthOrigin(apiUrl: string): Promise<string> {
@@ -140,10 +227,11 @@ async function registerClient(authUrl: string): Promise<string> {
     throw new Error(`OAuth client registration failed (${res.status}): ${text}`);
   }
   const json = (await res.json()) as { client_id?: unknown };
-  if (typeof json.client_id !== "string" || !json.client_id) {
+  const clientId = typeof json.client_id === "string" ? json.client_id.trim() : "";
+  if (!clientId) {
     throw new Error("OAuth client registration returned no client_id.");
   }
-  return json.client_id;
+  return clientId;
 }
 
 export async function startDeviceLogin(options?: {
@@ -152,38 +240,60 @@ export async function startDeviceLogin(options?: {
   readonly authPath?: string;
 }): Promise<DeviceLoginStart> {
   const apiUrl = normalizeOrigin(
-    options?.apiUrl ?? process.env.HYPER_API_URL ?? DEFAULT_HYPER_API_URL,
+    nonEmpty(options?.apiUrl) ?? nonEmpty(process.env.HYPER_API_URL) ?? DEFAULT_HYPER_API_URL,
   );
-  const authUrl = options?.authUrl
-    ? normalizeOrigin(options.authUrl)
-    : process.env.HYPER_AUTH_URL
-      ? normalizeOrigin(process.env.HYPER_AUTH_URL)
-      : await discoverAuthOrigin(apiUrl);
+  const rawAuthUrl = nonEmpty(options?.authUrl) ?? nonEmpty(process.env.HYPER_AUTH_URL);
+  const authUrl = rawAuthUrl ? normalizeOrigin(rawAuthUrl) : await discoverAuthOrigin(apiUrl);
 
   const existing = loadStoredAuth(options?.authPath);
-  const clientId =
-    existing && existing.authUrl === authUrl && existing.clientId
-      ? existing.clientId
-      : await registerClient(authUrl);
+  const cachedClientId =
+    existing && existing.authUrl === authUrl ? nonEmpty(existing.clientId) : undefined;
+  let usedCachedClient = Boolean(cachedClientId);
+  let clientId = cachedClientId ?? (await registerClient(authUrl));
 
-  const form = new URLSearchParams({
-    client_id: clientId,
-    resource: `${apiUrl}/mcp`,
-    scope: AGENT_OAUTH_SCOPES,
-  });
+  const requestDeviceCode = async (cid: string) => {
+    const form = new URLSearchParams({
+      client_id: cid,
+      resource: `${apiUrl}/mcp`,
+      scope: AGENT_OAUTH_SCOPES,
+    });
+    const res = await fetch(`${authUrl}/v1/auth/mcp/device/code`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+      },
+      body: form.toString(),
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return { res, json };
+  };
 
-  const res = await fetch(`${authUrl}/v1/auth/mcp/device/code`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      accept: "application/json",
-    },
-    body: form.toString(),
-  });
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  let { res, json } = await requestDeviceCode(clientId);
+  if (!res.ok && usedCachedClient && json.error === "invalid_client") {
+    usedCachedClient = false;
+    clientId = await registerClient(authUrl);
+    ({ res, json } = await requestDeviceCode(clientId));
+  }
+
   if (!res.ok) {
     throw new Error(
       `Device login start failed (${res.status}): ${String(json.error_description ?? json.error ?? res.statusText)}`,
+    );
+  }
+
+  const deviceCode = typeof json.device_code === "string" ? json.device_code.trim() : "";
+  const userCode = typeof json.user_code === "string" ? json.user_code.trim() : "";
+  const verificationUri =
+    typeof json.verification_uri === "string" ? json.verification_uri.trim() : "";
+  const verificationUriComplete =
+    typeof json.verification_uri_complete === "string" && json.verification_uri_complete.trim()
+      ? json.verification_uri_complete.trim()
+      : verificationUri;
+
+  if (!deviceCode || !userCode || !verificationUri) {
+    throw new Error(
+      "Device login start returned an incomplete response (missing device_code, user_code, or verification_uri).",
     );
   }
 
@@ -191,12 +301,10 @@ export async function startDeviceLogin(options?: {
     apiUrl,
     authUrl,
     clientId,
-    deviceCode: String(json.device_code ?? ""),
-    userCode: String(json.user_code ?? ""),
-    verificationUri: String(json.verification_uri ?? ""),
-    verificationUriComplete: String(
-      json.verification_uri_complete ?? json.verification_uri ?? "",
-    ),
+    deviceCode,
+    userCode,
+    verificationUri,
+    verificationUriComplete,
     intervalSeconds:
       typeof json.interval === "number" && json.interval >= 1 ? json.interval : 5,
     expiresInSeconds:
@@ -214,6 +322,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
+    timer.unref?.();
     const onAbort = () => {
       clearTimeout(timer);
       reject(new Error("Cancelled"));
@@ -230,7 +339,13 @@ export async function pollDeviceLogin(
   const deadline = Date.now() + start.expiresInSeconds * 1000;
 
   while (Date.now() < deadline) {
+    if (options?.signal?.aborted) {
+      throw new Error("Cancelled");
+    }
     await sleep(intervalMs, options?.signal);
+    if (options?.signal?.aborted) {
+      throw new Error("Cancelled");
+    }
 
     const form = new URLSearchParams({
       grant_type: DEVICE_GRANT_TYPE,
@@ -244,10 +359,18 @@ export async function pollDeviceLogin(
         accept: "application/json",
       },
       body: form.toString(),
+      signal: options?.signal,
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
 
-    if (res.ok && typeof json.access_token === "string") {
+    if (res.ok) {
+      const accessToken = typeof json.access_token === "string" ? json.access_token.trim() : "";
+      if (!accessToken) {
+        throw new Error("Device token exchange succeeded but returned an empty access_token.");
+      }
+      if (options?.signal?.aborted) {
+        throw new Error("Cancelled");
+      }
       const expiresIn =
         typeof json.expires_in === "number" && json.expires_in > 0
           ? json.expires_in
@@ -256,7 +379,7 @@ export async function pollDeviceLogin(
         apiUrl: start.apiUrl,
         authUrl: start.authUrl,
         clientId: start.clientId,
-        accessToken: json.access_token,
+        accessToken,
         expiresAtMs: Date.now() + expiresIn * 1000,
       };
       saveStoredAuth(stored, options?.authPath);
@@ -285,114 +408,41 @@ export async function pollDeviceLogin(
   throw new Error("Device sign-in timed out before approval.");
 }
 
-export async function requestZeroArgCallJoin(
-  options: ZeroArgJoinOptions,
-): Promise<ApprovedCallJoin> {
-  const stored = loadStoredAuth(options.authPath);
-  const envToken = process.env.HYPER_ACCESS_TOKEN?.trim();
-  const accessToken = envToken || stored?.accessToken;
-  const apiUrl = normalizeOrigin(
-    options.apiUrl ??
-      process.env.HYPER_API_URL ??
-      stored?.apiUrl ??
-      DEFAULT_HYPER_API_URL,
-  );
-
-  if (!accessToken) {
+/** Lists active Hyper calls the signed-in user is currently participating in. */
+export async function listActiveCallSessions(options?: {
+  readonly apiUrl?: string;
+  readonly meetingCode?: string;
+  readonly authPath?: string;
+}): Promise<readonly ActiveCallSession[]> {
+  const creds = resolveHyperAccessToken(options);
+  if (!creds) {
     throw new Error(
-      "Not signed in to Hyper yet. Call `hyper_call_login` (or run `hyper-agent login`) once, or pass a one-time `hyper_link_v1...` pairing code.",
+      "Not signed in to Hyper yet. Call `hyper_call_login` (or run `hyper-headless-cli login`) first.",
     );
   }
-  if (!envToken && stored && stored.expiresAtMs <= Date.now()) {
-    throw new Error(
-      "Your Hyper sign-in expired. Call `hyper_call_login` (or run `hyper-agent login`) to refresh it.",
-    );
+  const url = new URL(`${creds.apiUrl}/v1/agent/sessions/active`);
+  if (options?.meetingCode?.trim()) {
+    url.searchParams.set("meetingCode", options.meetingCode.trim());
   }
-
-  const createRes = await fetch(`${apiUrl}/v1/agent/join-requests`, {
-    method: "POST",
+  const res = await fetch(url, {
     headers: {
-      authorization: `Bearer ${accessToken}`,
-      "content-type": "application/json",
+      authorization: `Bearer ${creds.accessToken}`,
       accept: "application/json",
     },
-    body: JSON.stringify({
-      agentName: options.agentName,
-      ...(options.vendor ? { vendor: options.vendor } : {}),
-      ...(options.cwd ? { cwd: options.cwd } : {}),
-      hostname: options.hostname ?? osHostname(),
-      ...(options.meetingCode ? { meetingCode: options.meetingCode } : {}),
-    }),
   });
-  const created = (await createRes.json().catch(() => ({}))) as Record<string, unknown>;
-  if (!createRes.ok) {
+  const json = (await res.json().catch(() => ({}))) as {
+    sessions?: ActiveCallSession[];
+    error?: string;
+    error_description?: string;
+    message?: string;
+  };
+  if (!res.ok) {
     throw new Error(
-      String(
-        created.error_description ??
-          created.error ??
-          `Could not request call join (${createRes.status})`,
-      ),
+      json.error_description ??
+        json.message ??
+        json.error ??
+        `Failed to list active sessions (${res.status})`,
     );
   }
-
-  const requestId = String(created.requestId ?? "");
-  const meetingName =
-    typeof created.meetingName === "string" ? created.meetingName : undefined;
-  const meetingCode =
-    typeof created.meetingCode === "string" ? created.meetingCode : undefined;
-  const expiresAtMs =
-    typeof created.expiresAtMs === "number"
-      ? created.expiresAtMs
-      : Date.now() + 90_000;
-
-  options.onStatus?.(
-    meetingName
-      ? `Waiting for your 1-click approval inside "${meetingName}"…`
-      : "Waiting for your 1-click approval inside your active Hyper call…",
-  );
-
-  while (Date.now() < expiresAtMs + 5_000) {
-    await sleep(1_000, options.signal);
-
-    const pollRes = await fetch(
-      `${apiUrl}/v1/agent/join-requests/${encodeURIComponent(requestId)}`,
-      {
-        headers: {
-          authorization: `Bearer ${accessToken}`,
-          accept: "application/json",
-        },
-      },
-    );
-    const poll = (await pollRes.json().catch(() => ({}))) as Record<string, unknown>;
-    if (!pollRes.ok) {
-      throw new Error(
-        String(
-          poll.error_description ??
-            poll.error ??
-            `Join approval poll failed (${pollRes.status})`,
-        ),
-      );
-    }
-
-    if (
-      poll.status === "approved" &&
-      typeof poll.url === "string" &&
-      typeof poll.token === "string"
-    ) {
-      return {
-        url: poll.url,
-        token: poll.token,
-        meetingName,
-        meetingCode,
-      };
-    }
-    if (poll.status === "denied") {
-      throw new Error("Join request was denied in the call.");
-    }
-    if (poll.status === "expired") {
-      throw new Error("Join request expired before it was approved in the call.");
-    }
-  }
-
-  throw new Error("Timed out waiting for approval in the Hyper call.");
+  return Array.isArray(json.sessions) ? json.sessions : [];
 }

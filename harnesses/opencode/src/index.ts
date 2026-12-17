@@ -5,44 +5,72 @@
  *   { "plugin": ["@hypervideo/opencode-plugin"] }
  *
  * Usage inside OpenCode:
- *   /hyper join hyper_link_v1.<pairing-code>
+ *   /hyper login
+ *   /hyper join [meeting-code]
  *   /hyper status
  *   /hyper leave
  *
- * Connects the active OpenCode session directly to the Hyper call gateway over
- * WebSocket (`HyperCallSession`):
- *  - Serializes spoken prompts safely into `client.session.prompt(...)` so they
- *    never race with active tool executions
- *  - Cancels immediately via `client.session.abort(...)` when a participant
- *    says "stop"
+ * Drives local `hyper-headless-cli join --stdio-bridge` + `hyper-lite`'s
+ * canonical `/mcp` server via `HyperCallSession`:
+ *  - Serializes incoming spoken tasks safely into `client.session.prompt(...)`
  *  - Streams live `tool.execute.before` / `tool.execute.after` progress to the
- *    Hyper meeting activity card
- *  - Exposes `hyper_call_join`, `hyper_call_leave`, `hyper_call_status`,
- *    `hyper_post_chat`, and `hyper_call_tool` (open-canvas, transcript, etc.)
- *    as native OpenCode tools
+ *    Hyper agent tile task list
+ *  - Exposes `hyper_call_login`, `hyper_call_join`, `hyper_call_leave`,
+ *    `hyper_call_status`, `hyper_call_say`, and `hyper_call_tool` (canonical
+ *    Hyper MCP) as native OpenCode tools
  */
 
 import {
-  type AcpToolKind,
-  type ApproveMode,
   HyperCallSession,
+  type HyperLiteMcpClient,
   pollDeviceLogin,
   type PromptTurnContext,
-  requestZeroArgCallJoin,
   startDeviceLogin,
 } from "@hypervideo/agent-bridge";
 
-function isDirectLinkInput(raw: string): boolean {
-  const trimmed = raw.trim();
-  return (
-    trimmed.startsWith("hyper_link_v1.") ||
-    trimmed.startsWith("hyper-agent://") ||
-    trimmed.startsWith("ws://") ||
-    trimmed.startsWith("wss://") ||
-    trimmed.includes("HYPER_AGENT_LINK") ||
-    trimmed.includes("hyper_link_v1.") ||
-    trimmed.includes("wss://")
-  );
+/** Minimal structural subset of Zod / `@opencode-ai/plugin`'s `tool.schema`. */
+export interface OpenCodeZodType {
+  optional(): OpenCodeZodType;
+  describe(description: string): OpenCodeZodType;
+}
+
+export interface OpenCodeZodSchema {
+  string(): OpenCodeZodType;
+  unknown(): OpenCodeZodType;
+  record(key: OpenCodeZodType, value: OpenCodeZodType): OpenCodeZodType;
+}
+
+async function loadOpenCodeZodSchema(
+  override?: OpenCodeZodSchema,
+): Promise<OpenCodeZodSchema | null> {
+  if (override) return override;
+  try {
+    const pkg = "@opencode-ai/plugin";
+    const mod = (await import(pkg)) as {
+      tool?: { schema?: OpenCodeZodSchema };
+      default?: { tool?: { schema?: OpenCodeZodSchema } };
+    };
+    const schema = mod.tool?.schema ?? mod.default?.tool?.schema;
+    if (schema && typeof schema.string === "function" && typeof schema.record === "function") {
+      return schema;
+    }
+  } catch {
+    // `@opencode-ai/plugin` is provided by the OpenCode host at runtime.
+  }
+  try {
+    const pkg = "zod";
+    const mod = (await import(pkg)) as {
+      z?: OpenCodeZodSchema;
+      default?: OpenCodeZodSchema;
+    };
+    const schema = mod.z ?? mod.default;
+    if (schema && typeof schema.string === "function" && typeof schema.record === "function") {
+      return schema;
+    }
+  } catch {
+    // Running outside OpenCode without zod installed.
+  }
+  return null;
 }
 
 /** Structural subset of `@opencode-ai/plugin`'s `PluginInput` so no runtime dep is required. */
@@ -117,31 +145,6 @@ export interface OpenCodeHooks {
   readonly tool?: Record<string, OpenCodeToolDefinition>;
 }
 
-function classifyToolKind(toolName: string): AcpToolKind {
-  const lower = toolName.toLowerCase();
-  if (lower.includes("read") || lower.includes("view") || lower.includes("cat")) return "read";
-  if (lower.includes("edit") || lower.includes("write") || lower.includes("patch")) return "edit";
-  if (lower.includes("delete") || lower.includes("rm")) return "delete";
-  if (
-    lower.includes("grep") ||
-    lower.includes("glob") ||
-    lower.includes("search") ||
-    lower.includes("find")
-  ) {
-    return "search";
-  }
-  if (
-    lower.includes("bash") ||
-    lower.includes("shell") ||
-    lower.includes("exec") ||
-    lower.includes("run")
-  ) {
-    return "execute";
-  }
-  if (lower.includes("fetch") || lower.includes("web") || lower.includes("http")) return "fetch";
-  return "other";
-}
-
 function extractResponseText(
   response: Awaited<ReturnType<OpenCodeSessionClient["prompt"]>>,
 ): string {
@@ -157,17 +160,48 @@ function extractResponseText(
 
 export interface HyperOpenCodePluginOptions {
   readonly title?: string;
-  readonly approve?: ApproveMode;
+  readonly cliBin?: string;
+  readonly cliCommand?: readonly string[];
+  readonly mcpClient?: HyperLiteMcpClient | null;
+  /** Optional Zod schema builder override (defaults to `@opencode-ai/plugin` `tool.schema` or `zod`). */
+  readonly schema?: OpenCodeZodSchema;
 }
 
 export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOptions = {}) {
   return async function hyperOpenCodePlugin(ctx: OpenCodePluginInput): Promise<OpenCodeHooks> {
+    const z = await loadOpenCodeZodSchema(pluginOptions.schema);
+    if (!z) {
+      throw new Error(
+        "@hypervideo/opencode-plugin requires `@opencode-ai/plugin` (or `zod`) to register OpenCode tool schemas. Install `@opencode-ai/plugin` in your OpenCode config directory (e.g. `npm --prefix ~/.config/opencode install @opencode-ai/plugin`).",
+      );
+    }
     let session: HyperCallSession | null = null;
     let activeOpenCodeSessionId: string | null = null;
     let activeTurn: PromptTurnContext | null = null;
-    const inflightTools = new Map<string, string>();
-    let turnQueue: Promise<void> = Promise.resolve();
+    let loginAbortController: AbortController | null = null;
+    let loginGeneration = 0;
+    let disposed = false;
+    let joinGeneration = 0;
+    let joinQueue: Promise<unknown> = Promise.resolve();
+    let connectAbortController: AbortController | null = null;
     const cwd = ctx.worktree ?? ctx.directory ?? process.cwd();
+
+    const enqueueJoinOp = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = joinQueue.then(fn, fn);
+      joinQueue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    };
+
+    const cancelPendingLogin = () => {
+      loginGeneration += 1;
+      if (loginAbortController) {
+        loginAbortController.abort();
+        loginAbortController = null;
+      }
+    };
 
     const notify = async (
       message: string,
@@ -195,21 +229,47 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         }
       }
       throw new Error(
-        "No active OpenCode session ID yet. Send a message or run `/hyper join <code>` inside a session.",
+        "No active OpenCode session ID yet. Send a message or run `/hyper join` inside a session.",
       );
     };
 
     const loginHyper = async (apiUrl?: string): Promise<string> => {
+      if (disposed) {
+        throw new Error("OpenCode plugin has been disposed.");
+      }
+      cancelPendingLogin();
+      const gen = ++loginGeneration;
       const start = await startDeviceLogin({ apiUrl });
+      if (disposed || gen !== loginGeneration) {
+        throw new Error("Hyper login was cancelled or superseded.");
+      }
+      if (loginAbortController) {
+        loginAbortController.abort();
+        loginAbortController = null;
+      }
+      const controller = new AbortController();
+      loginAbortController = controller;
       void notify(
         `Open ${start.verificationUriComplete} and approve code ${start.userCode}`,
         "info",
       );
-      void pollDeviceLogin(start)
+      void pollDeviceLogin(start, { signal: controller.signal })
         .then((stored) => {
+          if (loginAbortController === controller) {
+            loginAbortController = null;
+          }
+          if (disposed || gen !== loginGeneration || controller.signal.aborted) {
+            return;
+          }
           void notify(`Signed in to ${stored.apiUrl} — run /hyper join anytime`, "success");
         })
         .catch((err) => {
+          if (loginAbortController === controller) {
+            loginAbortController = null;
+          }
+          if (disposed || gen !== loginGeneration || controller.signal.aborted) {
+            return;
+          }
           void notify(
             `Hyper login failed: ${err instanceof Error ? err.message : String(err)}`,
             "error",
@@ -223,92 +283,100 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
       });
     };
 
-    const joinCall = async (
-      linkInput: string,
+    const joinCallSerialized = async (
+      gen: number,
+      meetingArg: string,
       opts: {
         readonly sessionID?: string;
-        readonly approve?: ApproveMode;
         readonly apiUrl?: string;
         readonly meetingCode?: string;
-      } = {},
+      },
     ): Promise<string> => {
+      if (disposed || gen !== joinGeneration) {
+        throw new Error("Hyper call join was cancelled or superseded.");
+      }
       if (opts.sessionID) {
         activeOpenCodeSessionId = opts.sessionID;
       }
       if (session) {
-        session.disconnect(0);
+        const prev = session;
         session = null;
+        activeTurn = null;
+        await prev.disconnect();
+      }
+      if (disposed || gen !== joinGeneration) {
+        throw new Error("Hyper call join was cancelled or superseded.");
       }
 
-      const trimmedLink = linkInput.trim();
-      let resolvedLink = trimmedLink;
-      let resolvedToken = process.env.HYPER_AGENT_LINK_TOKEN;
-      let meetingName: string | undefined;
+      const meetingCode = opts.meetingCode ?? (meetingArg.trim() || undefined);
+      const connectController = new AbortController();
+      connectAbortController = connectController;
+      let attachedSession: HyperCallSession | null = null;
+      let closedBeforeAttachReason: string | null = null;
 
-      if (!trimmedLink || !isDirectLinkInput(trimmedLink)) {
-        const approved = await requestZeroArgCallJoin({
-          agentName: pluginOptions.title ?? "OpenCode",
-          vendor: "unknown",
-          cwd,
-          meetingCode: opts.meetingCode ?? (trimmedLink || undefined),
-          apiUrl: opts.apiUrl,
-          onStatus: (msg) => {
-            void notify(msg, "info");
-          },
-        });
-        resolvedLink = approved.url;
-        resolvedToken = approved.token;
-        meetingName = approved.meetingName;
-      }
-
-      let readyTools: string[] = [];
-      let resolveReady!: () => void;
-      const readyPromise = new Promise<void>((resolve) => {
-        resolveReady = resolve;
-      });
-
-      const nextSession = await HyperCallSession.connect({
-        link: resolvedLink,
-        envToken: resolvedToken,
-        identity: {
-          name: "opencode",
-          title: pluginOptions.title ?? "OpenCode",
-          version: "0.1.0",
-          program: "opencode",
-        },
-        cwd,
-        approve: opts.approve ?? pluginOptions.approve ?? "ask",
-        onReady: ({ tools }) => {
-          readyTools = tools.map((t) => t.name);
-          resolveReady();
-          void notify(
-            `Connected to Hyper call (${readyTools.length} meeting tools ready)`,
-            "success",
-          );
-        },
-        onCancel: async () => {
-          if (activeOpenCodeSessionId && ctx.client.session.abort) {
-            try {
-              await ctx.client.session.abort({ path: { id: activeOpenCodeSessionId } });
-            } catch {
-              // Ignore if session already idle.
-            }
+      const handleSessionClose = (reason: string) => {
+        if (attachedSession && session === attachedSession) {
+          session = null;
+          activeTurn = null;
+          if (!disposed) {
+            void notify(`Disconnected from Hyper call (${reason || "session ended"})`, "info");
           }
-        },
-        onPrompt: (turn) => {
-          // Serialize prompts so two voice turns can never overlap on the same OpenCode session.
-          const run = turnQueue.then(async () => {
+        }
+      };
+
+      let nextSession: HyperCallSession;
+      try {
+        nextSession = await HyperCallSession.connect({
+          identity: {
+            name: "opencode",
+            title: pluginOptions.title ?? "OpenCode",
+            version: "0.2.0",
+          },
+          meetingCode,
+          apiUrl: opts.apiUrl,
+          cliBin: pluginOptions.cliBin,
+          cliCommand: pluginOptions.cliCommand,
+          mcpClient: pluginOptions.mcpClient,
+          cwd,
+          serializePrompts: true,
+          signal: connectController.signal,
+          onReady: (info) => {
+            if (disposed || gen !== joinGeneration) return;
+            const modeNote = info.wakeWordAvailable ? "wake word ready" : "manual listen mode";
+            void notify(
+              `Connected to ${info.meetingName || info.meetingCode} (${modeNote}, ${info.tools.length} MCP tools)`,
+              "success",
+            );
+          },
+          onClose: (_code: number, reason: string) => {
+            if (attachedSession) {
+              handleSessionClose(reason);
+            } else {
+              closedBeforeAttachReason = reason;
+            }
+          },
+          onPrompt: async (turn) => {
             if (turn.signal.aborted) {
               return { stopReason: "cancelled" as const };
             }
             activeTurn = turn;
-            inflightTools.clear();
+            let targetSessionId: string | null = null;
+            const onAbort = () => {
+              const sid = targetSessionId ?? activeOpenCodeSessionId;
+              if (sid && ctx.client.session.abort) {
+                void ctx.client.session.abort({ path: { id: sid } }).catch(() => {});
+              }
+            };
+            turn.signal.addEventListener("abort", onAbort, { once: true });
             try {
-              const targetSessionId = await ensureOpenCodeSessionId();
+              targetSessionId = await ensureOpenCodeSessionId();
+              if (turn.signal.aborted) {
+                return { stopReason: "cancelled" as const };
+              }
               const response = await ctx.client.session.prompt({
                 path: { id: targetSessionId },
                 body: {
-                  system: turn.systemInstructions ?? undefined,
+                  system: turn.systemInstructions,
                   parts: [{ type: "text", text: turn.prompt }],
                 },
               });
@@ -322,70 +390,86 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
               const answer = extractResponseText(response);
               return { answer: answer || "Done.", stopReason: "end_turn" as const };
             } finally {
-              // Close any tools still marked in-progress on the call card.
-              for (const [, acpToolId] of inflightTools) {
-                turn.emitToolUpdate(acpToolId, turn.signal.aborted ? "failed" : "completed");
-              }
-              inflightTools.clear();
+              turn.signal.removeEventListener("abort", onAbort);
               if (activeTurn === turn) {
                 activeTurn = null;
               }
             }
-          });
-          turnQueue = run.then(
-            () => undefined,
-            () => undefined,
-          );
-          return run;
-        },
-      });
+          },
+        });
+      } finally {
+        if (connectAbortController === connectController) {
+          connectAbortController = null;
+        }
+      }
+
+      if (disposed || gen !== joinGeneration) {
+        await nextSession.disconnect();
+        throw new Error("Hyper call join was cancelled or superseded while connecting.");
+      }
+
+      if (closedBeforeAttachReason !== null || nextSession.phase === "closed") {
+        await nextSession.disconnect();
+        throw new Error(
+          `hyper-headless-cli exited while finalizing session (${closedBeforeAttachReason || "closed"})`,
+        );
+      }
 
       session = nextSession;
-      nextSession.on("close", (_code: number, reason: string) => {
-        if (session === nextSession) {
-          session = null;
-          activeTurn = null;
-          void notify(`Disconnected from Hyper call (${reason || "session ended"})`, "info");
-        }
-      });
+      attachedSession = nextSession;
 
-      // Wait briefly for initial handshake & tool list (non-fatal if gateway sends session/new slightly later).
-      await Promise.race([
-        readyPromise,
-        new Promise<void>((resolve) => {
-          const t = setTimeout(resolve, 3_000);
-          t.unref?.();
-        }),
-      ]);
-
+      const info = nextSession.readyInfo;
       return JSON.stringify({
         connected: true,
-        ...(meetingName ? { meetingName } : {}),
         phase: nextSession.phase,
-        sessionId: nextSession.currentSessionId,
+        sessionId: info?.sessionId ?? null,
+        meetingCode: info?.meetingCode ?? null,
+        meetingName: info?.meetingName ?? null,
+        voiceEnabled: info?.voiceEnabled ?? false,
+        wakeWordAvailable: info?.wakeWordAvailable ?? false,
         openCodeSessionId: activeOpenCodeSessionId,
-        meetingTools: readyTools,
+        meetingTools: (info?.tools ?? []).map((t) => t.name),
       });
     };
 
+    const joinCall = (
+      meetingArg: string,
+      opts: {
+        readonly sessionID?: string;
+        readonly apiUrl?: string;
+        readonly meetingCode?: string;
+      } = {},
+    ): Promise<string> => {
+      const gen = ++joinGeneration;
+      connectAbortController?.abort();
+      return enqueueJoinOp(() => joinCallSerialized(gen, meetingArg, opts));
+    };
+
     const leaveCall = async (): Promise<string> => {
-      if (!session) {
-        return JSON.stringify({
-          disconnected: false,
-          message: "Not currently connected to a Hyper call.",
-        });
-      }
-      session.disconnect(0);
-      session = null;
-      activeTurn = null;
-      await notify("Left Hyper call", "info");
-      return JSON.stringify({ disconnected: true });
+      joinGeneration += 1;
+      connectAbortController?.abort();
+      return await enqueueJoinOp(async () => {
+        if (!session) {
+          return JSON.stringify({
+            disconnected: false,
+            message: "Not currently connected to a Hyper call.",
+          });
+        }
+        const prev = session;
+        session = null;
+        activeTurn = null;
+        await prev.disconnect();
+        await notify("Left Hyper call", "info");
+        return JSON.stringify({ disconnected: true });
+      });
     };
 
     const getStatus = (): string =>
       JSON.stringify({
         connected: session !== null && session.phase !== "closed",
         phase: session?.phase ?? "closed",
+        tileState: session?.tileState ?? "idle",
+        wakeWordAvailable: session?.wakeWordAvailable ?? false,
         sessionId: session?.currentSessionId ?? null,
         openCodeSessionId: activeOpenCodeSessionId,
       });
@@ -396,7 +480,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         if (!commands.hyper) {
           commands.hyper = {
             description:
-              "Connect or disconnect this OpenCode session from a live Hyper video call (/hyper join [code] | login [api-url] | status | leave)",
+              "Connect or disconnect this OpenCode session from a live Hyper video call (/hyper join [meeting-code] | login [api-url] | status | leave)",
             template: "Handle the Hyper call command: $ARGUMENTS",
           };
           config.command = commands;
@@ -415,9 +499,19 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         if (sid && (event.type === "session.created" || event.type === "session.updated")) {
           activeOpenCodeSessionId = sid;
         }
-        if (event.type === "server.instance.disposed" && session) {
-          session.disconnect(0);
-          session = null;
+        if (event.type === "server.instance.disposed") {
+          disposed = true;
+          joinGeneration += 1;
+          connectAbortController?.abort();
+          cancelPendingLogin();
+          void enqueueJoinOp(async () => {
+            if (session) {
+              const prev = session;
+              session = null;
+              activeTurn = null;
+              await prev.disconnect();
+            }
+          });
         }
       },
 
@@ -440,14 +534,8 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
           return;
         }
 
-        if (
-          sub === "join" ||
-          sub.startsWith("hyper_link_v1.") ||
-          sub.startsWith("hyper-agent://") ||
-          sub.startsWith("wss://")
-        ) {
-          const linkInput = sub === "join" ? tail : rawArgs;
-          const result = await joinCall(linkInput, { sessionID: input.sessionID });
+        if (sub === "join") {
+          const result = await joinCall(tail, { sessionID: input.sessionID });
           output.parts.splice(0, output.parts.length, {
             type: "text",
             text: `Hyper call connected. Summarize this status concisely for the user without calling tools: ${result}`,
@@ -473,37 +561,23 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
 
       "tool.execute.before"(input) {
         if (!activeTurn) return;
-        const callKey = input.callID ?? `${input.tool}-${Date.now()}`;
-        const acpToolId = activeTurn.emitToolStart(
-          `Running ${input.tool}`,
-          classifyToolKind(input.tool),
-          callKey,
-        );
-        inflightTools.set(callKey, acpToolId);
+        activeTurn.emitProgress(`Running ${input.tool}`);
       },
 
       "tool.execute.after"(input, output) {
-        if (!activeTurn || !input.callID) return;
-        const acpToolId = inflightTools.get(input.callID);
-        if (acpToolId) {
-          inflightTools.delete(input.callID);
-          activeTurn.emitToolUpdate(
-            acpToolId,
-            "completed",
-            output.title || `Finished ${input.tool}`,
-          );
-        }
+        if (!activeTurn) return;
+        activeTurn.emitProgress(output.title || `Finished ${input.tool}`);
       },
 
       tool: {
         hyper_call_login: {
           description:
-            "Sign in to your Hyper account once (RFC 8628 device flow) so `/hyper join` works with zero arguments and 1-click in-call approval.",
+            "Sign in to your Hyper account once (RFC 8628 device flow, saved to ~/.hyper/auth.json) so `/hyper join` works with zero arguments.",
           args: {
-            api_url: {
-              type: "string",
-              description: "Optional Hyper API origin (defaults to https://api.hyper.video).",
-            },
+            api_url: z
+              .string()
+              .optional()
+              .describe("Optional Hyper API origin (defaults to https://api.hyper.video)."),
           },
           execute: async (args) => {
             const apiUrl = typeof args.api_url === "string" ? args.api_url : undefined;
@@ -512,52 +586,54 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         },
         hyper_call_join: {
           description:
-            "Join your live Hyper video call. Call with NO arguments (if signed in) for 1-click approval inside the call, or pass a pairing code (`hyper_link_v1...`).",
+            "Join your live Hyper video call via `hyper-headless-cli` as an attested Agent tile. Call with NO arguments to auto-join your active call, or pass `meeting_code`.",
           args: {
-            link: {
-              type: "string",
-              description:
-                "Optional. Omit for zero-arg 1-click approval in your active call, or pass a pairing code from Hyper.",
-            },
+            meeting_code: z
+              .string()
+              .optional()
+              .describe("Optional meeting short code when in multiple calls."),
           },
           execute: async (args, context) => {
-            const link = typeof args.link === "string" ? args.link : "";
-            return await joinCall(link, { sessionID: context.sessionID });
+            const meetingCode = typeof args.meeting_code === "string" ? args.meeting_code : "";
+            return await joinCall(meetingCode, { sessionID: context.sessionID });
           },
         },
         hyper_call_leave: {
           description: "Leave the currently connected Hyper video call.",
+          args: {},
           execute: async () => await leaveCall(),
         },
         hyper_call_status: {
           description: "Check whether this OpenCode session is connected to a Hyper video call.",
+          args: {},
           execute: async () => getStatus(),
         },
-        hyper_post_chat: {
-          description: "Post a message into the live Hyper video call chat.",
+        hyper_call_say: {
+          description: "Speak or queue a short announcement into the live Hyper video call.",
           args: {
-            text: { type: "string", description: "Message text to post to the call chat." },
+            text: z.string().describe("Short spoken announcement."),
           },
           execute: async (args) => {
             if (!session || session.phase === "closed") {
-              throw new Error("Not connected to a Hyper call. Run `/hyper join <code>` first.");
+              throw new Error("Not connected to a Hyper call. Run `/hyper join` first.");
             }
-            const res = await session.callMeetingTool("post_chat", {
-              text: String(args.text ?? ""),
-            });
-            return JSON.stringify(res);
+            session.say(String(args.text ?? ""));
+            return JSON.stringify({ ok: true });
           },
         },
         hyper_call_tool: {
           description:
-            "Call any live Hyper meeting tool by name (such as `post_chat`, `hyper_get_open_canvas`, `hyper_get_canvas`, or `hyper_use_canvas_tool`).",
+            "Call any canonical Hyper MCP tool by name (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces).",
           args: {
-            name: { type: "string", description: "Meeting tool name." },
-            arguments: { type: "object", description: "JSON arguments for the meeting tool." },
+            name: z.string().describe("Canonical Hyper MCP tool name."),
+            arguments: z
+              .record(z.string(), z.unknown())
+              .optional()
+              .describe("JSON arguments for the tool."),
           },
           execute: async (args) => {
             if (!session || session.phase === "closed") {
-              throw new Error("Not connected to a Hyper call. Run `/hyper join <code>` first.");
+              throw new Error("Not connected to a Hyper call. Run `/hyper join` first.");
             }
             const name = typeof args.name === "string" ? args.name : "";
             const toolArgs =

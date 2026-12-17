@@ -1,18 +1,18 @@
 ---
-description: Join your live Hyper video call from this Claude Code session (zero-arg with 1-click approval, or with a pairing code)
-argument-hint: [pairing-code-or-meeting-code]
-allowed-tools: mcp__hyper__hyper_call_join, mcp__hyper__hyper_call_login, mcp__hyper__hyper_call_status
+description: Join your active Hyper video call from this Claude Code session via hyper-headless-cli
+argument-hint: [meeting-code]
+allowed-tools: mcp__plugin_hyper_hyper__hyper_call_join, mcp__plugin_hyper_hyper__hyper_call_login, mcp__plugin_hyper_hyper__hyper_call_status, mcp__plugin_hyper_hyper__hyper_call_sessions, mcp__hyper__hyper_call_join, mcp__hyper__hyper_call_login, mcp__hyper__hyper_call_status, mcp__hyper__hyper_call_sessions
 ---
 
 Connect this Claude Code session to the user's live Hyper video call using the `hyper_call_join` MCP tool:
 
-- If `$ARGUMENTS` is empty, call `hyper_call_join({})` with NO arguments. This finds the user's active Hyper call and pops a 1-click **Approve** prompt inside their call.
-- If `$ARGUMENTS` is non-empty, call `hyper_call_join({ link: "$ARGUMENTS" })`.
+- If `$ARGUMENTS` is empty, call `hyper_call_join({})` with NO arguments. `hyper-headless-cli` automatically joins the user's active Hyper call as an attested Agent tile.
+- If `$ARGUMENTS` is non-empty, call `hyper_call_join({ meeting_code: "$ARGUMENTS" })`.
 
-If `hyper_call_join` says the user is not signed in yet, either run `hyper_call_login({})` and give them the browser link + short code to approve once (or offer that they can paste a one-time `hyper_link_v1...` pairing code from Hyper's **More → Connect local agent** dialog).
+If `hyper_call_join` says the user is not signed in yet, call `hyper_call_login({ wait: false })` and show them the browser link + short code to approve once.
 
 After `hyper_call_join` succeeds, concisely report:
 
-1. That Claude Code is connected to the Hyper call.
-2. Which meeting tools are available (e.g. `post_chat`, open-canvas tools).
-3. Remind the user that spoken requests from the call will stream directly into this session (when launched with `--channels plugin:hyper@hypervideo-plugins`) and can be stopped at any time with `/hyper:leave`.
+1. That Claude Code is connected to the Hyper call (and whether wake-word listening or manual Listen mode is active based on `wakeWordAvailable`).
+2. Whether local duplex voice (`voiceEnabled`) is configured (if false, mention `hyper-headless-cli setup` to configure `~/.config/hyper/agent.toml`).
+3. Remind the user that spoken requests from the call stream directly into this session (when launched with `--channels plugin:hyper@hypervideo-plugins`) and can be ended anytime with `/hyper:leave`.

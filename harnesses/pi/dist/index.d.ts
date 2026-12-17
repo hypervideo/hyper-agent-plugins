@@ -2,21 +2,18 @@
  * Native Pi Coding Agent extension for Hyper Video Calls (`@hypervideo/pi-hyper`).
  *
  * Install:
- *   pi install npm:@hypervideo/pi-hyper
+ *   pi install git:github.com/hypervideo/hyper-agent-plugins
  *
  * Usage inside Pi:
- *   /hyper join hyper_link_v1.<pairing-code>
+ *   /hyper login
+ *   /hyper join [meeting-code]
  *   /hyper status
  *   /hyper leave
  *
- * Integrates natively with Pi's ExtensionAPI:
- *  - Registers `/hyper` slash command + `hyper_call_join`, `hyper_call_leave`,
- *    `hyper_post_chat`, and `hyper_call_tool` (open-canvas, transcript, etc.)
- *  - Displays live connection state in Pi's TUI via `ctx.ui.setStatus` & `setWidget`
- *  - Feeds spoken call requests straight into Pi via `pi.sendUserMessage(...)`
- *  - Streams `tool_execution_start` / `tool_execution_end` live to the call tile
- *  - Aborts running turns immediately via `ctx.abort()` on spoken "stop"
+ * Drives local `hyper-headless-cli join --stdio-bridge` + `hyper-lite`'s
+ * canonical `/mcp` server via `HyperCallSession`.
  */
+import { type HyperLiteMcpClient } from "@hypervideo/agent-bridge";
 /** Structural subset of Pi's `ExtensionContext` / `ExtensionAPI` (zero runtime peer dep). */
 export interface PiUiContext {
     readonly notify?: (message: string, level?: "info" | "warning" | "error") => void;
@@ -73,4 +70,13 @@ export interface PiExtensionAPI {
         readonly deliverAs?: "steer" | "followUp";
     }) => void;
 }
-export default function hyperPiExtension(pi: PiExtensionAPI): void;
+export interface HyperPiExtensionOptions {
+    readonly cliBin?: string;
+    readonly cliCommand?: readonly string[];
+    readonly mcpClient?: HyperLiteMcpClient | null;
+    /** Maximum time to wait for Pi to emit `agent_end` before failing the turn (default 300000ms). */
+    readonly turnTimeoutMs?: number;
+}
+export declare function createHyperPiExtension(extOptions?: HyperPiExtensionOptions): (pi: PiExtensionAPI) => void;
+declare const _default: (pi: PiExtensionAPI) => void;
+export default _default;

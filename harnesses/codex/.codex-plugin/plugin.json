@@ -21,7 +21,7 @@
     "websiteURL": "https://hyper.video",
     "defaultPrompt": [
       "Join my Hyper call",
-      "Sign in to Hyper so I can join calls with 1-click approval"
+      "Sign in to Hyper so I can join calls with zero arguments"
     ]
   }
 }

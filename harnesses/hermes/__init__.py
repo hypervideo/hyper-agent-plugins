@@ -1,59 +1,39 @@
 """Hermes Agent native plugin for live Hyper Video Calls.
 
-Install into `~/.hermes/plugins/hyper/` (or via `hermes plugins install`).
+Install into `~/.hermes/plugins/hyper/`.
 
-Implements Hermes's standard `register(ctx)` entrypoint:
-  - Registers the `"hyper"` Messaging Gateway platform adapter (`ctx.register_platform`)
-    so Hermes treats a live Hyper call identically to Telegram/Discord/Slack
-  - Registers native tools (`hyper_call_join`, `hyper_call_leave`, `hyper_call_status`,
-    `hyper_post_chat`, `hyper_call_tool`) via `ctx.register_tool`
-  - Hooks `on_tool_start`, `on_tool_end`, and `on_shutdown` to stream real-time
-    tool execution cards onto the Hyper meeting tile and clean up on exit
+Drives local `hyper-headless-cli join --stdio-bridge` + `hyper-lite`'s canonical
+`/mcp` server using pure Python stdlib.
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
-from typing import Any, Awaitable, Callable, Dict, Optional
+from typing import Any, Awaitable, Callable, Dict, Optional, Sequence
 
 try:
     from .bridge import (
         HyperCallBridge,
         TurnContext,
-        is_direct_link_input,
+        list_active_sessions,
         poll_device_login,
-        request_zero_arg_call_join,
+        resolve_access_token,
         start_device_login,
     )
 except ImportError:  # pragma: no cover - direct script loading
     from bridge import (
         HyperCallBridge,
         TurnContext,
-        is_direct_link_input,
+        list_active_sessions,
         poll_device_login,
-        request_zero_arg_call_join,
+        resolve_access_token,
         start_device_login,
     )
 
 
-def _classify_tool_kind(tool_name: str) -> str:
-    lower = tool_name.lower()
-    if any(k in lower for k in ("read", "view", "cat")):
-        return "read"
-    if any(k in lower for k in ("edit", "write", "patch")):
-        return "edit"
-    if any(k in lower for k in ("grep", "search", "find")):
-        return "search"
-    if any(k in lower for k in ("bash", "shell", "terminal", "exec", "run")):
-        return "execute"
-    if any(k in lower for k in ("fetch", "web", "http", "browser")):
-        return "fetch"
-    return "other"
-
-
 class HyperPlatformAdapter:
-    """Hermes Messaging Gateway platform adapter backed by `HyperCallBridge`."""
+    """Hermes Messaging Gateway platform adapter backed by `hyper-headless-cli`."""
 
     platform_name = "hyper"
 
@@ -61,12 +41,25 @@ class HyperPlatformAdapter:
         self,
         message_handler: Optional[Callable[[Dict[str, Any]], Awaitable[Optional[str]]]] = None,
         *,
-        approve: str = "ask",
+        cli_bin: Optional[str] = None,
+        cli_command: Optional[Sequence[str]] = None,
     ) -> None:
         self._message_handler = message_handler
-        self._approve = approve
+        self._cli_bin = cli_bin
+        self._cli_command = cli_command
         self._bridge: Optional[HyperCallBridge] = None
-        self._inflight_tools: Dict[str, str] = {}
+        self._connect_lock = asyncio.Lock()
+        self._connect_gen = 0
+        self._connect_task: Optional[asyncio.Task[Any]] = None
+        self._login_gen = 0
+        self._shutdown = False
+        self._login_task: Optional[asyncio.Task[Any]] = None
+
+    def _cancel_inflight_connect(self) -> None:
+        task = self._connect_task
+        self._connect_task = None
+        if task is not None and not task.done():
+            task.cancel()
 
     def set_message_handler(
         self, handler: Callable[[Dict[str, Any]], Awaitable[Optional[str]]]
@@ -77,162 +70,308 @@ class HyperPlatformAdapter:
     def is_connected(self) -> bool:
         return self._bridge is not None and self._bridge.phase != "closed"
 
+    async def cancel_background_login(self) -> None:
+        self._login_gen += 1
+        task = self._login_task
+        self._login_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+    def start_background_login(
+        self,
+        start: Dict[str, Any],
+        *,
+        auth_path: Optional[str] = None,
+        expected_gen: Optional[int] = None,
+    ) -> asyncio.Task[Any]:
+        if self._shutdown or (expected_gen is not None and expected_gen != self._login_gen):
+            raise RuntimeError("Hyper login was cancelled or superseded.")
+        if expected_gen is None:
+            self._login_gen += 1
+        prev = self._login_task
+        if prev is not None and not prev.done():
+            prev.cancel()
+
+        task = asyncio.create_task(poll_device_login(start, auth_path=auth_path))
+        self._login_task = task
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            if self._login_task is done_task:
+                self._login_task = None
+            if not done_task.cancelled():
+                # Consume exception to prevent "Task exception was never retrieved" warnings.
+                _ = done_task.exception()
+
+        task.add_done_callback(_on_done)
+        return task
+
+    async def login(
+        self,
+        *,
+        api_url: Optional[str] = None,
+        auth_url: Optional[str] = None,
+        wait: bool = False,
+        auth_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if self._shutdown:
+            raise RuntimeError("Hermes Hyper plugin is shut down.")
+        await self.cancel_background_login()
+        if self._shutdown:
+            raise RuntimeError("Hermes Hyper plugin is shut down.")
+        self._login_gen += 1
+        gen = self._login_gen
+        start = await start_device_login(
+            api_url=api_url,
+            auth_url=auth_url,
+            auth_path=auth_path,
+        )
+        if self._shutdown or gen != self._login_gen:
+            raise RuntimeError("Hyper login was cancelled or superseded.")
+        if wait:
+            task = self.start_background_login(start, auth_path=auth_path, expected_gen=gen)
+            try:
+                stored = await task
+            except asyncio.CancelledError:
+                if self._shutdown or gen != self._login_gen:
+                    raise RuntimeError("Hyper login was cancelled or superseded.") from None
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
+                if self._login_task is task:
+                    self._login_task = None
+                raise
+            if self._shutdown or gen != self._login_gen:
+                raise RuntimeError("Hyper login was cancelled or superseded.")
+            return {
+                "signed_in": True,
+                "api_url": stored["apiUrl"],
+                "message": "Signed in to Hyper. You can now call `hyper_call_join` with no arguments.",
+            }
+        self.start_background_login(start, auth_path=auth_path, expected_gen=gen)
+        return {
+            "signed_in": False,
+            "user_code": start["userCode"],
+            "verification_url": start["verificationUriComplete"],
+            "message": f"Open {start['verificationUriComplete']} and approve code {start['userCode']}. Once approved, call `hyper_call_join` with no arguments.",
+        }
+
     async def connect(
         self,
-        link: str = "",
         *,
-        cwd: Optional[str] = None,
-        approve: Optional[str] = None,
-        api_url: Optional[str] = None,
         meeting_code: Optional[str] = None,
-        wait_ready_timeout: float = 5.0,
+        session_id: Optional[str] = None,
+        api_url: Optional[str] = None,
+        config_path: Optional[str] = None,
+        auth_path: Optional[str] = None,
+        mcp_url: Optional[str] = None,
+        access_token: Optional[str] = None,
+        cwd: Optional[str] = None,
+        wait_ready_timeout: float = 15.0,
     ) -> Dict[str, Any]:
-        if self._bridge is not None:
-            await self._bridge.disconnect(0)
-            self._bridge = None
+        if self._shutdown:
+            raise RuntimeError("Hyper adapter is shut down.")
+        self._connect_gen += 1
+        gen = self._connect_gen
+        self._cancel_inflight_connect()
+        async with self._connect_lock:
+            if self._shutdown:
+                raise RuntimeError("Hyper adapter is shut down.")
+            if gen != self._connect_gen:
+                raise RuntimeError("Hyper call join was superseded before connecting.")
+            if self._bridge is not None:
+                prev = self._bridge
+                self._bridge = None
+                await prev.disconnect()
+            if self._shutdown:
+                raise RuntimeError("Hyper adapter is shut down.")
+            if gen != self._connect_gen:
+                raise RuntimeError("Hyper call join was superseded before connecting.")
 
-        trimmed = link.strip()
-        resolved_link = trimmed
-        env_token: Optional[str] = None
-        meeting_name: Optional[str] = None
+            async def _on_prompt(turn: TurnContext) -> Optional[str]:
+                if self._message_handler is None:
+                    return "Hermes is connected, but no message handler is attached yet."
+                event = {
+                    "platform": "hyper",
+                    "task_id": turn.task_id,
+                    "session_id": turn.session_id,
+                    "speaker": turn.speaker,
+                    "text": turn.prompt,
+                    "recent_transcript": turn.recent_transcript,
+                    "cancel_event": turn.cancel_event,
+                    "turn": turn,
+                }
+                return await self._message_handler(event)
 
-        if not trimmed or not is_direct_link_input(trimmed):
-            approved = await request_zero_arg_call_join(
-                agent_name="Hermes",
-                vendor="unknown",
-                cwd=cwd,
-                meeting_code=meeting_code or (trimmed or None),
-                api_url=api_url,
+            connect_task = asyncio.create_task(
+                HyperCallBridge.connect(
+                    _on_prompt,
+                    name="Hermes",
+                    api_url=api_url,
+                    meeting_code=meeting_code,
+                    session_id=session_id,
+                    config_path=config_path,
+                    auth_path=auth_path,
+                    cli_bin=self._cli_bin,
+                    cli_command=self._cli_command,
+                    mcp_url=mcp_url,
+                    access_token=access_token,
+                    cwd=cwd,
+                    ready_timeout=wait_ready_timeout,
+                    defer_task_delivery=True,
+                )
             )
-            resolved_link = approved["url"]
-            env_token = approved["token"]
-            meeting_name = approved.get("meetingName")
+            self._connect_task = connect_task
+            try:
+                bridge = await connect_task
+            except asyncio.CancelledError:
+                internally_cancelled = self._shutdown or gen != self._connect_gen
+                if self._connect_task is connect_task:
+                    self._connect_task = None
+                if not connect_task.done():
+                    connect_task.cancel()
+                    try:
+                        await connect_task
+                    except BaseException:
+                        pass
+                elif not connect_task.cancelled() and connect_task.exception() is None:
+                    await connect_task.result().disconnect()
+                if internally_cancelled:
+                    raise RuntimeError(
+                        "Hyper call join was cancelled or superseded while connecting."
+                    ) from None
+                raise
+            finally:
+                if self._connect_task is connect_task:
+                    self._connect_task = None
 
-        async def _on_prompt(turn: TurnContext) -> Optional[str]:
-            if self._message_handler is None:
-                return "Hermes is connected, but no message handler is attached yet."
-            event = {
-                "platform": "hyper",
-                "session_id": turn.session_id,
-                "text": turn.prompt,
-                "system_instructions": turn.system_instructions,
-                "cancel_event": turn.cancel_event,
-                "turn": turn,
+            if self._shutdown or gen != self._connect_gen or bridge.phase == "closed":
+                await bridge.disconnect()
+                if self._shutdown or gen != self._connect_gen:
+                    raise RuntimeError("Hyper call join was cancelled or superseded while connecting.")
+                raise RuntimeError("hyper-headless-cli exited before adapter attached.")
+            self._bridge = bridge
+            bridge.start_delivering_tasks()
+
+            return {
+                "connected": True,
+                "phase": bridge.phase,
+                "session_id": bridge.session_id,
+                "meeting_code": bridge.meeting_code,
+                "meeting_name": bridge.meeting_name,
+                "voice_enabled": bridge.voice_enabled,
+                "wake_word_available": bridge.wake_word_available,
+                "meeting_tools": [t.get("name") for t in bridge.meeting_tools],
             }
-            return await self._message_handler(event)
-
-        bridge = await HyperCallBridge.connect(
-            resolved_link,
-            _on_prompt,
-            env_token=env_token,
-            cwd=cwd,
-            approve=approve or self._approve,
-            name="hermes",
-            title="Hermes",
-        )
-        self._bridge = bridge
-
-        try:
-            await asyncio.wait_for(bridge.ready_event.wait(), timeout=wait_ready_timeout)
-        except asyncio.TimeoutError:
-            pass
-
-        result: Dict[str, Any] = {
-            "connected": True,
-            "phase": bridge.phase,
-            "session_id": bridge.session_id,
-            "meeting_tools": [t.get("name") for t in bridge.meeting_tools],
-        }
-        if meeting_name:
-            result["meeting_name"] = meeting_name
-        return result
 
     async def disconnect(self) -> Dict[str, Any]:
-        if self._bridge is None:
-            return {"disconnected": False, "message": "Not connected to a Hyper call."}
-        await self._bridge.disconnect(0)
-        self._bridge = None
-        self._inflight_tools.clear()
-        return {"disconnected": True}
+        self._connect_gen += 1
+        self._cancel_inflight_connect()
+        async with self._connect_lock:
+            if self._bridge is None:
+                return {"disconnected": False, "message": "Not connected to a Hyper call."}
+            prev = self._bridge
+            self._bridge = None
+            await prev.disconnect()
+            return {"disconnected": True}
+
+    async def shutdown(self) -> Dict[str, Any]:
+        self._shutdown = True
+        self._connect_gen += 1
+        self._cancel_inflight_connect()
+        await self.cancel_background_login()
+        return await self.disconnect()
 
     def status(self) -> Dict[str, Any]:
-        return {
+        signed_in = False
+        auth_error: Optional[str] = None
+        try:
+            signed_in = resolve_access_token() is not None
+        except Exception as exc:
+            signed_in = False
+            auth_error = str(exc)
+        res: Dict[str, Any] = {
             "connected": self.is_connected,
+            "signed_in": signed_in,
             "phase": self._bridge.phase if self._bridge else "closed",
             "session_id": self._bridge.session_id if self._bridge else None,
-            "meeting_tools": [t.get("name") for t in (self._bridge.meeting_tools if self._bridge else [])],
+            "meeting_code": self._bridge.meeting_code if self._bridge else None,
+            "wake_word_available": self._bridge.wake_word_available if self._bridge else False,
+            "voice_enabled": self._bridge.voice_enabled if self._bridge else False,
+            "meeting_tools": [
+                t.get("name") for t in (self._bridge.meeting_tools if self._bridge else [])
+            ],
         }
+        if auth_error:
+            res["auth_error"] = auth_error
+        return res
 
-    async def call_meeting_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    async def say(self, text: str) -> Dict[str, Any]:
+        if not self._bridge or self._bridge.phase == "closed":
+            raise RuntimeError("Not connected to a Hyper call. Call `hyper_call_join` first.")
+        await self._bridge.say(text)
+        return {"ok": True}
+
+    async def call_meeting_tool(
+        self, name: str, arguments: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
         if not self._bridge or self._bridge.phase == "closed":
             raise RuntimeError("Not connected to a Hyper call. Call `hyper_call_join` first.")
         return await self._bridge.call_meeting_tool(name, arguments or {})
 
-    async def notify_tool_start(self, call_id: str, tool_name: str) -> None:
+    async def notify_tool_start(self, _call_id: str, tool_name: str) -> None:
         turn = self._bridge.current_turn if self._bridge else None
         if turn is None:
             return
-        acp_id = await turn.emit_tool_start(
-            f"Running {tool_name}", _classify_tool_kind(tool_name), call_id
-        )
-        self._inflight_tools[call_id] = acp_id
+        await turn.emit_progress(f"Running {tool_name}")
 
     async def notify_tool_end(
-        self, call_id: str, tool_name: str, *, failed: bool = False
+        self, _call_id: str, tool_name: str, *, failed: bool = False
     ) -> None:
         turn = self._bridge.current_turn if self._bridge else None
-        acp_id = self._inflight_tools.pop(call_id, None)
-        if turn is None or acp_id is None:
+        if turn is None:
             return
-        await turn.emit_tool_update(
-            acp_id,
-            "failed" if failed else "completed",
-            f"Finished {tool_name}",
-        )
+        await turn.emit_progress(f"Failed {tool_name}" if failed else f"Finished {tool_name}")
 
 
 def register(ctx: Any) -> HyperPlatformAdapter:
     """Hermes Agent plugin entrypoint called during plugin discovery."""
     adapter = HyperPlatformAdapter()
 
-    # 1. Register as a first-class Messaging Gateway platform if supported by this Hermes build.
     if hasattr(ctx, "register_platform"):
         ctx.register_platform("hyper", adapter)
 
-    # 2. Register native Hermes tools so the agent (or `/hyper` prompts) can join/interact directly.
     if hasattr(ctx, "register_tool"):
         async def _login(args: Dict[str, Any], **_kwargs: Any) -> str:
-            start = await start_device_login(
+            res = await adapter.login(
                 api_url=args.get("api_url"),
                 auth_url=args.get("auth_url"),
+                wait=args.get("wait") is True,
             )
-            if args.get("wait") is True:
-                stored = await poll_device_login(start)
-                return json.dumps(
-                    {
-                        "signed_in": True,
-                        "api_url": stored["apiUrl"],
-                        "message": "Signed in to Hyper. You can now call `hyper_call_join` with no arguments.",
-                    }
-                )
-            asyncio.create_task(poll_device_login(start))
-            return json.dumps(
-                {
-                    "signed_in": False,
-                    "user_code": start["userCode"],
-                    "verification_url": start["verificationUriComplete"],
-                    "message": f"Open {start['verificationUriComplete']} and approve code {start['userCode']}. Once approved, call `hyper_call_join` with no arguments.",
-                }
-            )
+            return json.dumps(res)
 
-        async def _join(args: Dict[str, Any], **_kwargs: Any) -> str:
-            link = str(args.get("link") or "").strip()
-            res = await adapter.connect(
-                link,
-                cwd=args.get("cwd"),
-                approve=args.get("approve"),
+        async def _sessions(args: Dict[str, Any], **_kwargs: Any) -> str:
+            sessions = await list_active_sessions(
                 api_url=args.get("api_url"),
                 meeting_code=args.get("meeting_code"),
+            )
+            return json.dumps({"sessions": sessions})
+
+        async def _join(args: Dict[str, Any], **_kwargs: Any) -> str:
+            res = await adapter.connect(
+                meeting_code=args.get("meeting_code"),
+                session_id=args.get("session_id"),
+                api_url=args.get("api_url"),
+                config_path=args.get("config"),
+                cwd=args.get("cwd"),
             )
             return json.dumps(res)
 
@@ -242,9 +381,8 @@ def register(ctx: Any) -> HyperPlatformAdapter:
         async def _status(_args: Dict[str, Any], **_kwargs: Any) -> str:
             return json.dumps(adapter.status())
 
-        async def _post_chat(args: Dict[str, Any], **_kwargs: Any) -> str:
-            res = await adapter.call_meeting_tool("post_chat", {"text": str(args.get("text") or "")})
-            return json.dumps(res)
+        async def _say(args: Dict[str, Any], **_kwargs: Any) -> str:
+            return json.dumps(await adapter.say(str(args.get("text") or "")))
 
         async def _call_tool(args: Dict[str, Any], **_kwargs: Any) -> str:
             name = str(args.get("name") or "").strip()
@@ -257,7 +395,7 @@ def register(ctx: Any) -> HyperPlatformAdapter:
             toolset="hyper",
             schema={
                 "name": "hyper_call_login",
-                "description": "Sign in to your Hyper account once (RFC 8628 device flow) so `hyper_call_join` works with zero arguments and 1-click in-call approval.",
+                "description": "Sign in to your Hyper account once (RFC 8628 device flow, saved to ~/.hyper/auth.json).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -270,19 +408,35 @@ def register(ctx: Any) -> HyperPlatformAdapter:
             handler=_login,
         )
         ctx.register_tool(
+            name="hyper_call_sessions",
+            toolset="hyper",
+            schema={
+                "name": "hyper_call_sessions",
+                "description": "List the signed-in user's active Hyper calls.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "api_url": {"type": "string"},
+                        "meeting_code": {"type": "string"},
+                    },
+                },
+            },
+            handler=_sessions,
+        )
+        ctx.register_tool(
             name="hyper_call_join",
             toolset="hyper",
             schema={
                 "name": "hyper_call_join",
-                "description": "Join your live Hyper video call. Call with NO arguments (if signed in via `hyper_call_login`) for 1-click approval inside the call, or pass a pairing code (`hyper_link_v1...`).",
+                "description": "Join your live Hyper video call via `hyper-headless-cli`. Call with NO arguments to auto-join your active call.",
                 "parameters": {
                     "type": "object",
                     "properties": {
-                        "link": {"type": "string"},
                         "meeting_code": {"type": "string"},
+                        "session_id": {"type": "string"},
                         "api_url": {"type": "string"},
+                        "config": {"type": "string"},
                         "cwd": {"type": "string"},
-                        "approve": {"type": "string", "enum": ["ask", "all", "reject"]},
                     },
                 },
             },
@@ -303,31 +457,31 @@ def register(ctx: Any) -> HyperPlatformAdapter:
             toolset="hyper",
             schema={
                 "name": "hyper_call_status",
-                "description": "Return current Hyper video call connection status and available meeting tools.",
+                "description": "Return current Hyper video call connection status and available canonical MCP tools.",
                 "parameters": {"type": "object", "properties": {}},
             },
             handler=_status,
         )
         ctx.register_tool(
-            name="hyper_post_chat",
+            name="hyper_call_say",
             toolset="hyper",
             schema={
-                "name": "hyper_post_chat",
-                "description": "Post a message into the live Hyper video call chat.",
+                "name": "hyper_call_say",
+                "description": "Speak or queue a short announcement into the active Hyper call.",
                 "parameters": {
                     "type": "object",
                     "properties": {"text": {"type": "string"}},
                     "required": ["text"],
                 },
             },
-            handler=_post_chat,
+            handler=_say,
         )
         ctx.register_tool(
             name="hyper_call_tool",
             toolset="hyper",
             schema={
                 "name": "hyper_call_tool",
-                "description": "Invoke any live Hyper meeting tool by name (`post_chat`, `hyper_get_open_canvas`, `hyper_use_canvas_tool`, etc.).",
+                "description": "Invoke any canonical Hyper MCP tool by name (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -340,7 +494,6 @@ def register(ctx: Any) -> HyperPlatformAdapter:
             handler=_call_tool,
         )
 
-    # 3. Register lifecycle hooks to mirror Hermes tool calls onto the meeting activity card.
     if hasattr(ctx, "register_hook"):
         ctx.register_hook(
             "on_tool_start",
@@ -352,6 +505,6 @@ def register(ctx: Any) -> HyperPlatformAdapter:
                 str(call_id), str(tool_name), failed=bool(failed)
             ),
         )
-        ctx.register_hook("on_shutdown", lambda **_kw: adapter.disconnect())
+        ctx.register_hook("on_shutdown", lambda **_kw: adapter.shutdown())
 
     return adapter

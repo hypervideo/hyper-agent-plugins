@@ -8,10 +8,12 @@ requires_env: []
 platforms:
   - hyper
 tools:
+  - hyper_call_login
+  - hyper_call_sessions
   - hyper_call_join
   - hyper_call_leave
   - hyper_call_status
-  - hyper_post_chat
+  - hyper_call_say
   - hyper_call_tool
 hooks:
   - on_tool_start

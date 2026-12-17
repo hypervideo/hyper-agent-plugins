@@ -20,20 +20,12 @@
     }
   },
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json --emitDeclarationOnly && bun build src/index.ts --target=node --format=esm --outfile=dist/index.js --external @opencode-ai/plugin --external zod",
     "check": "tsc -p tsconfig.json --noEmit",
     "test": "bun test tests"
   },
-  "dependencies": {
-    "@hypervideo/agent-bridge": "^0.1.0"
-  },
   "peerDependencies": {
     "@opencode-ai/plugin": ">=1.0.0"
-  },
-  "peerDependenciesMeta": {
-    "@opencode-ai/plugin": {
-      "optional": true
-    }
   },
   "engines": {
     "node": ">=22.0.0"
