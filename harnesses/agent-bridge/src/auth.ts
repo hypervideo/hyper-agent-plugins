@@ -7,13 +7,24 @@
  * and `hyper-lite`'s canonical `/mcp` endpoint.
  */
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync,
+} from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
 export const DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video";
 export const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
-export const AGENT_OAUTH_SCOPES = "workspaces:read meetings:read meetings:write";
+export const AGENT_OAUTH_SCOPES =
+  "calendars:read content:read content:write meetings:read meetings:write workspace-members:read workspaces:read";
 
 export interface StoredHyperAuth {
   readonly apiUrl: string;
@@ -45,10 +56,36 @@ export function defaultAuthFilePath(): string {
   return process.env.HYPER_AUTH_FILE?.trim() || join(homedir(), ".hyper", "auth.json");
 }
 
+function nonEmpty(value: string | null | undefined): string | undefined {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function isLoopbackHost(hostname: string): boolean {
+  const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return bare === "localhost" || bare === "127.0.0.1" || bare === "::1";
+}
+
 export function normalizeOrigin(raw: string): string {
   const trimmed = raw.trim().replace(/\/+$/, "");
-  const parsed = new URL(trimmed);
-  return parsed.origin;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid Hyper URL: ${JSON.stringify(raw)}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Hyper URL must not embed credentials: ${parsed.origin}`);
+  }
+  if (parsed.protocol === "https:") {
+    return parsed.origin;
+  }
+  if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
+    return parsed.origin;
+  }
+  throw new Error(
+    `Refusing insecure non-HTTPS Hyper URL "${parsed.origin}". Use https:// (plain http:// is only allowed for loopback hosts).`,
+  );
 }
 
 export function loadStoredAuth(authPath = defaultAuthFilePath()): StoredHyperAuth | null {
@@ -74,31 +111,70 @@ export function saveStoredAuth(
   auth: StoredHyperAuth,
   authPath = defaultAuthFilePath(),
 ): void {
-  mkdirSync(dirname(authPath), { recursive: true, mode: 0o700 });
-  writeFileSync(authPath, `${JSON.stringify(auth, null, 2)}\n`, {
-    encoding: "utf8",
-    mode: 0o600,
-  });
+  const absPath = resolve(authPath);
+  const dir = dirname(absPath);
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  try {
+    chmodSync(dir, 0o700);
+  } catch {
+    // Best-effort tightening on existing directories.
+  }
+
+  const tmpPath = join(dir, `.auth.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+  const payload = `${JSON.stringify(auth, null, 2)}\n`;
+  let fd: number | null = null;
+  try {
+    fd = openSync(tmpPath, "wx", 0o600);
+    writeSync(fd, payload, 0, "utf8");
+    closeSync(fd);
+    fd = null;
+    chmodSync(tmpPath, 0o600);
+    renameSync(tmpPath, absPath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors during cleanup.
+      }
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {
+      // Ignore unlink errors during cleanup.
+    }
+    throw err;
+  }
 }
 
 export function resolveHyperAccessToken(options?: {
   readonly apiUrl?: string;
   readonly authPath?: string;
 }): { readonly apiUrl: string; readonly accessToken: string } | null {
+  const explicitApiUrl = nonEmpty(options?.apiUrl) ?? nonEmpty(process.env.HYPER_API_URL);
+  const validatedExplicitOrigin = explicitApiUrl ? normalizeOrigin(explicitApiUrl) : undefined;
   const stored = loadStoredAuth(options?.authPath);
-  const envToken = process.env.HYPER_ACCESS_TOKEN?.trim();
-  const accessToken = envToken || stored?.accessToken;
-  if (!accessToken) return null;
-  if (!envToken && stored && stored.expiresAtMs <= Date.now()) {
+  const envToken = nonEmpty(process.env.HYPER_ACCESS_TOKEN);
+
+  if (envToken) {
+    const apiUrl =
+      validatedExplicitOrigin ??
+      (stored && nonEmpty(stored.apiUrl) ? normalizeOrigin(stored.apiUrl) : DEFAULT_HYPER_API_URL);
+    return { apiUrl, accessToken: envToken };
+  }
+
+  if (!stored || !nonEmpty(stored.accessToken) || stored.expiresAtMs <= Date.now()) {
     return null;
   }
-  const apiUrl = normalizeOrigin(
-    options?.apiUrl ??
-      process.env.HYPER_API_URL ??
-      stored?.apiUrl ??
-      DEFAULT_HYPER_API_URL,
-  );
-  return { apiUrl, accessToken };
+
+  const storedOrigin = normalizeOrigin(stored.apiUrl);
+  const targetOrigin = validatedExplicitOrigin ?? storedOrigin;
+  if (targetOrigin !== storedOrigin) {
+    throw new Error(
+      `Refusing to send stored Hyper credentials for ${storedOrigin} to different origin ${targetOrigin}. Run \`hyper_call_login({ api_url: "${targetOrigin}" })\` (or \`hyper-headless-cli login --api-url ${targetOrigin}\`) to authenticate for ${targetOrigin}.`,
+    );
+  }
+  return { apiUrl: targetOrigin, accessToken: stored.accessToken };
 }
 
 export async function discoverAuthOrigin(apiUrl: string): Promise<string> {
@@ -158,13 +234,10 @@ export async function startDeviceLogin(options?: {
   readonly authPath?: string;
 }): Promise<DeviceLoginStart> {
   const apiUrl = normalizeOrigin(
-    options?.apiUrl ?? process.env.HYPER_API_URL ?? DEFAULT_HYPER_API_URL,
+    nonEmpty(options?.apiUrl) ?? nonEmpty(process.env.HYPER_API_URL) ?? DEFAULT_HYPER_API_URL,
   );
-  const authUrl = options?.authUrl
-    ? normalizeOrigin(options.authUrl)
-    : process.env.HYPER_AUTH_URL
-      ? normalizeOrigin(process.env.HYPER_AUTH_URL)
-      : await discoverAuthOrigin(apiUrl);
+  const rawAuthUrl = nonEmpty(options?.authUrl) ?? nonEmpty(process.env.HYPER_AUTH_URL);
+  const authUrl = rawAuthUrl ? normalizeOrigin(rawAuthUrl) : await discoverAuthOrigin(apiUrl);
 
   const existing = loadStoredAuth(options?.authPath);
   const clientId =
@@ -220,6 +293,7 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
+    timer.unref?.();
     const onAbort = () => {
       clearTimeout(timer);
       reject(new Error("Cancelled"));
@@ -236,7 +310,13 @@ export async function pollDeviceLogin(
   const deadline = Date.now() + start.expiresInSeconds * 1000;
 
   while (Date.now() < deadline) {
+    if (options?.signal?.aborted) {
+      throw new Error("Cancelled");
+    }
     await sleep(intervalMs, options?.signal);
+    if (options?.signal?.aborted) {
+      throw new Error("Cancelled");
+    }
 
     const form = new URLSearchParams({
       grant_type: DEVICE_GRANT_TYPE,
@@ -250,10 +330,14 @@ export async function pollDeviceLogin(
         accept: "application/json",
       },
       body: form.toString(),
+      signal: options?.signal,
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
 
     if (res.ok && typeof json.access_token === "string") {
+      if (options?.signal?.aborted) {
+        throw new Error("Cancelled");
+      }
       const expiresIn =
         typeof json.expires_in === "number" && json.expires_in > 0
           ? json.expires_in
@@ -316,11 +400,15 @@ export async function listActiveCallSessions(options?: {
   const json = (await res.json().catch(() => ({}))) as {
     sessions?: ActiveCallSession[];
     error?: string;
+    error_description?: string;
     message?: string;
   };
   if (!res.ok) {
     throw new Error(
-      json.message ?? json.error ?? `Failed to list active sessions (${res.status})`,
+      json.error_description ??
+        json.message ??
+        json.error ??
+        `Failed to list active sessions (${res.status})`,
     );
   }
   return Array.isArray(json.sessions) ? json.sessions : [];

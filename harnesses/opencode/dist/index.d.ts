@@ -16,10 +16,20 @@
  *  - Streams live `tool.execute.before` / `tool.execute.after` progress to the
  *    Hyper agent tile task list
  *  - Exposes `hyper_call_login`, `hyper_call_join`, `hyper_call_leave`,
- *    `hyper_call_status`, `hyper_call_say`, `hyper_post_chat`, and
- *    `hyper_call_tool` (canonical Hyper MCP) as native OpenCode tools
+ *    `hyper_call_status`, `hyper_call_say`, and `hyper_call_tool` (canonical
+ *    Hyper MCP) as native OpenCode tools
  */
 import { type HyperLiteMcpClient } from "@hypervideo/agent-bridge";
+/** Minimal structural subset of Zod / `@opencode-ai/plugin`'s `tool.schema`. */
+export interface OpenCodeZodType {
+    optional(): OpenCodeZodType;
+    describe(description: string): OpenCodeZodType;
+}
+export interface OpenCodeZodSchema {
+    string(): OpenCodeZodType;
+    unknown(): OpenCodeZodType;
+    record(key: OpenCodeZodType, value: OpenCodeZodType): OpenCodeZodType;
+}
 /** Structural subset of `@opencode-ai/plugin`'s `PluginInput` so no runtime dep is required. */
 export interface OpenCodeSessionClient {
     create?: (input?: {
@@ -130,6 +140,8 @@ export interface HyperOpenCodePluginOptions {
     readonly cliBin?: string;
     readonly cliCommand?: readonly string[];
     readonly mcpClient?: HyperLiteMcpClient | null;
+    /** Optional Zod schema builder override (defaults to `@opencode-ai/plugin` `tool.schema` or `zod`). */
+    readonly schema?: OpenCodeZodSchema;
 }
 export declare function createHyperOpenCodePlugin(pluginOptions?: HyperOpenCodePluginOptions): (ctx: OpenCodePluginInput) => Promise<OpenCodeHooks>;
 export declare const HyperOpenCodePlugin: (ctx: OpenCodePluginInput) => Promise<OpenCodeHooks>;

@@ -40,7 +40,11 @@ describe("Claude Code Hyper plugin", () => {
 
     const joinCmd = readFileSync(resolve(PLUGIN_ROOT, "commands/join.md"), "utf8");
     assert.ok(joinCmd.includes("hyper_call_join"));
+    assert.ok(joinCmd.includes("mcp__plugin_hyper_hyper__hyper_call_join"));
     const skill = readFileSync(resolve(PLUGIN_ROOT, "skills/hyper-call/SKILL.md"), "utf8");
+    assert.ok(skill.includes("mcp__plugin_hyper_hyper__hyper_call_join"));
+    assert.ok(!skill.includes("post_chat"));
+    assert.ok(!skill.includes("hyper_get_open_canvas"));
     assert.ok(
       skill.includes("notifications/claude/channel") ||
         skill.includes("claude/channel") ||

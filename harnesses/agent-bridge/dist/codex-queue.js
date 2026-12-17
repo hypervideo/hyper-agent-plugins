@@ -9,7 +9,10 @@
 import { spawn } from "node:child_process";
 import { closeSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, join, resolve } from "node:path";
+const MAX_ROLLOUT_FIRST_LINE_BYTES = 1024 * 1024;
+const ROLLOUT_CHUNK_BYTES = 8192;
+const ROLLOUT_UUID_RE = /^rollout-.*-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
 export function inferCodexHome(cwdHint) {
     if (process.env.CODEX_HOME?.trim()) {
         return process.env.CODEX_HOME.trim();
@@ -26,15 +29,37 @@ export function isPluginCachePath(pathStr) {
     const normalized = pathStr.replaceAll("\\", "/");
     return normalized.includes("/plugins/cache/");
 }
+function extractRolloutFilenameUuid(filePath) {
+    const match = ROLLOUT_UUID_RE.exec(basename(filePath));
+    return match?.[1] ?? null;
+}
 function readFirstLine(filePath) {
     let fd = null;
     try {
         fd = openSync(filePath, "r");
-        const buf = Buffer.alloc(4096);
-        const bytes = readSync(fd, buf, 0, buf.length, 0);
-        const chunk = buf.toString("utf8", 0, bytes);
-        const nl = chunk.indexOf("\n");
-        return (nl >= 0 ? chunk.slice(0, nl) : chunk).trim();
+        const chunks = [];
+        let totalBytes = 0;
+        let offset = 0;
+        const buf = Buffer.allocUnsafe(ROLLOUT_CHUNK_BYTES);
+        while (totalBytes < MAX_ROLLOUT_FIRST_LINE_BYTES) {
+            const toRead = Math.min(ROLLOUT_CHUNK_BYTES, MAX_ROLLOUT_FIRST_LINE_BYTES - totalBytes);
+            const bytes = readSync(fd, buf, 0, toRead, offset);
+            if (bytes <= 0)
+                break;
+            offset += bytes;
+            const slice = Buffer.from(buf.subarray(0, bytes));
+            const nl = slice.indexOf(0x0a);
+            if (nl >= 0) {
+                chunks.push(slice.subarray(0, nl));
+                return Buffer.concat(chunks).toString("utf8").trim();
+            }
+            chunks.push(slice);
+            totalBytes += bytes;
+        }
+        if (totalBytes >= MAX_ROLLOUT_FIRST_LINE_BYTES) {
+            return null;
+        }
+        return Buffer.concat(chunks).toString("utf8").trim() || null;
     }
     catch {
         return null;
@@ -87,28 +112,38 @@ function findLatestCodexRollout(codexHome, preferredCwd) {
     let latestAny = null;
     const limit = Math.min(candidates.length, 15);
     for (let i = 0; i < limit; i++) {
-        const line = readFirstLine(candidates[i].path);
-        if (!line)
-            continue;
-        try {
-            const parsed = JSON.parse(line);
-            const id = parsed.payload?.id ?? parsed.payload?.session_id;
-            const rolloutCwd = parsed.payload?.cwd;
-            if (typeof id !== "string" || !id)
-                continue;
-            const found = {
-                threadId: id,
-                ...(typeof rolloutCwd === "string" && rolloutCwd ? { cwd: rolloutCwd } : {}),
-                codexHome,
-            };
-            if (!latestAny)
-                latestAny = found;
-            if (preferredCwd && rolloutCwd && resolve(rolloutCwd) === resolve(preferredCwd)) {
-                return found;
+        const filePath = candidates[i].path;
+        const line = readFirstLine(filePath);
+        let found = null;
+        if (line) {
+            try {
+                const parsed = JSON.parse(line);
+                const id = parsed.payload?.id ?? parsed.payload?.session_id;
+                const rolloutCwd = parsed.payload?.cwd;
+                if (typeof id === "string" && id) {
+                    found = {
+                        threadId: id,
+                        ...(typeof rolloutCwd === "string" && rolloutCwd ? { cwd: rolloutCwd } : {}),
+                        codexHome,
+                    };
+                }
+            }
+            catch {
+                // Fall through to filename UUID fallback.
             }
         }
-        catch {
-            // Skip unreadable rollout header.
+        if (!found) {
+            const fallbackUuid = extractRolloutFilenameUuid(filePath);
+            if (fallbackUuid) {
+                found = { threadId: fallbackUuid, codexHome };
+            }
+        }
+        if (!found)
+            continue;
+        if (!latestAny)
+            latestAny = found;
+        if (preferredCwd && found.cwd && resolve(found.cwd) === resolve(preferredCwd)) {
+            return found;
         }
     }
     return latestAny;
@@ -128,8 +163,10 @@ export function resolveActiveCodexSession(cwd, codexHomeHint) {
 export function queueIntoCodexThread(options) {
     const resolved = options.resolved ?? resolveActiveCodexSession(options.fallbackCwd);
     if (!resolved) {
-        options.log(`No active Codex thread ID found for turn ${options.turnId}; ensure CODEX_THREAD_ID is set or Codex session rollouts exist.`);
-        return;
+        const err = new Error(`No active Codex thread ID found for turn ${options.turnId}; ensure CODEX_THREAD_ID is set or Codex session rollouts exist.`);
+        options.log(err.message);
+        options.onFailure?.(err);
+        return Promise.reject(err);
     }
     const message = [
         `[Hyper Call Voice Request — turn_id: ${options.turnId}]`,
@@ -142,16 +179,52 @@ export function queueIntoCodexThread(options) {
         ...process.env,
         ...(resolved.codexHome ? { CODEX_HOME: resolved.codexHome } : {}),
     };
-    const child = spawn(codexBin, ["queue", "--thread", resolved.threadId, "--message", message, "--resume"], {
-        stdio: ["ignore", "pipe", "pipe"],
-        env: childEnv,
-    });
-    child.stderr.on("data", (chunk) => {
-        const text = chunk.toString("utf8").trim();
-        if (text)
-            options.log(`[codex queue] ${text}`);
-    });
-    child.on("error", (err) => {
-        options.log(`[codex queue] failed to spawn ${codexBin}: ${err.message}`);
+    return new Promise((resolvePromise, rejectPromise) => {
+        let settled = false;
+        const stderrLines = [];
+        const fail = (err) => {
+            if (settled)
+                return;
+            settled = true;
+            options.onFailure?.(err);
+            rejectPromise(err);
+        };
+        const child = spawn(codexBin, ["queue", "--thread", resolved.threadId, "--message", message, "--resume"], {
+            stdio: ["ignore", "ignore", "pipe"],
+            env: childEnv,
+        });
+        child.stderr?.on("data", (chunk) => {
+            const text = chunk.toString("utf8").trim();
+            if (!text)
+                return;
+            for (const line of text.split(/\r?\n/)) {
+                if (!line.trim())
+                    continue;
+                stderrLines.push(line.trim());
+                if (stderrLines.length > 20) {
+                    stderrLines.shift();
+                }
+                options.log(`[codex queue] ${line.trim()}`);
+            }
+        });
+        child.on("error", (err) => {
+            const wrapped = new Error(`[codex queue] failed to spawn ${codexBin}: ${err.message}`);
+            options.log(wrapped.message);
+            fail(wrapped);
+        });
+        child.on("close", (code, signal) => {
+            if (settled)
+                return;
+            if (code === 0) {
+                settled = true;
+                resolvePromise();
+                return;
+            }
+            const detail = stderrLines.at(-1);
+            const status = signal ? `signal ${signal}` : `exit code ${code ?? "unknown"}`;
+            const err = new Error(`[codex queue] ${codexBin} exited with ${status}${detail ? `: ${detail}` : ""}`);
+            options.log(err.message);
+            fail(err);
+        });
     });
 }

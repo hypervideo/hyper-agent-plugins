@@ -13,20 +13,34 @@ Implements:
 from __future__ import annotations
 
 import asyncio
+from collections import deque
 import json
 import os
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video"
 DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
-AGENT_OAUTH_SCOPES = "workspaces:read meetings:read meetings:write"
+AGENT_OAUTH_SCOPES = (
+    "calendars:read content:read content:write meetings:read meetings:write "
+    "workspace-members:read workspaces:read"
+)
+REQUESTED_MCP_PROTOCOL_VERSION = "2025-06-18"
+SUBPROCESS_STREAM_LIMIT = 4 * 1024 * 1024
+
+
+def _non_empty(value: Optional[str]) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    trimmed = value.strip()
+    return trimmed or None
 
 
 def default_auth_file_path() -> str:
@@ -46,11 +60,30 @@ def resolve_headless_cli_binary(explicit: Optional[str] = None) -> str:
     return "hyper-headless-cli"
 
 
+def _is_loopback_host(hostname: str) -> bool:
+    bare = hostname.lower().strip("[]")
+    return bare in ("localhost", "127.0.0.1", "::1")
+
+
 def _normalize_origin(raw: str) -> str:
-    parsed = urlparse(raw.strip().rstrip("/"))
-    if not parsed.scheme or not parsed.netloc:
+    trimmed = raw.strip().rstrip("/")
+    parsed = urlparse(trimmed)
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ("https", "http") or not parsed.netloc or not parsed.hostname:
         raise ValueError(f"Invalid Hyper URL: {raw!r}")
-    return f"{parsed.scheme}://{parsed.netloc}"
+    if parsed.username or parsed.password:
+        raise ValueError(f"Hyper URL must not embed credentials: {raw!r}")
+    hostname = parsed.hostname.lower()
+    if scheme == "http" and not _is_loopback_host(hostname):
+        raise ValueError(
+            f"Refusing insecure non-HTTPS Hyper URL '{scheme}://{parsed.netloc}'. "
+            "Use https:// (plain http:// is only allowed for loopback hosts)."
+        )
+    port = parsed.port
+    default_port = 443 if scheme == "https" else 80
+    host_display = f"[{hostname}]" if ":" in hostname else hostname
+    port_suffix = f":{port}" if (port is not None and port != default_port) else ""
+    return f"{scheme}://{host_display}{port_suffix}"
 
 
 def load_stored_auth(auth_path: Optional[str] = None) -> Optional[Dict[str, Any]]:
@@ -73,30 +106,70 @@ def load_stored_auth(auth_path: Optional[str] = None) -> Optional[Dict[str, Any]
 
 
 def save_stored_auth(auth: Dict[str, Any], auth_path: Optional[str] = None) -> None:
-    path = auth_path or default_auth_file_path()
-    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(json.dumps(auth, indent=2) + "\n")
+    path = os.path.abspath(auth_path or default_auth_file_path())
+    parent = os.path.dirname(path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(parent, 0o700)
+    except OSError:
+        pass
+    tmp_path = os.path.join(parent, f".auth.{os.getpid()}.{uuid.uuid4().hex}.tmp")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)
+        except AttributeError:
+            os.chmod(tmp_path, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fd = -1
+            fh.write(json.dumps(auth, indent=2) + "\n")
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        os.replace(tmp_path, path)
+    except Exception:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 def resolve_access_token(
     *, api_url: Optional[str] = None, auth_path: Optional[str] = None
 ) -> Optional[Tuple[str, str]]:
+    explicit_api = _non_empty(api_url) or _non_empty(os.environ.get("HYPER_API_URL"))
+    validated_explicit = _normalize_origin(explicit_api) if explicit_api else None
     stored = load_stored_auth(auth_path)
-    env_token = os.environ.get("HYPER_ACCESS_TOKEN", "").strip()
-    token = env_token or (stored["accessToken"] if stored else "")
-    if not token:
+    env_token = _non_empty(os.environ.get("HYPER_ACCESS_TOKEN"))
+
+    if env_token:
+        origin = validated_explicit or (
+            _normalize_origin(stored["apiUrl"])
+            if stored and _non_empty(stored.get("apiUrl"))
+            else DEFAULT_HYPER_API_URL
+        )
+        return origin, env_token
+
+    if not stored or not _non_empty(stored.get("accessToken")) or stored["expiresAtMs"] <= time.time() * 1000:
         return None
-    if not env_token and stored and stored["expiresAtMs"] <= time.time() * 1000:
-        return None
-    origin = _normalize_origin(
-        api_url
-        or os.environ.get("HYPER_API_URL")
-        or (stored["apiUrl"] if stored else None)
-        or DEFAULT_HYPER_API_URL
-    )
-    return origin, token
+
+    stored_origin = _normalize_origin(stored["apiUrl"])
+    target_origin = validated_explicit or stored_origin
+    if target_origin != stored_origin:
+        raise ValueError(
+            f"Refusing to send stored Hyper credentials for {stored_origin} to different origin "
+            f"{target_origin}. Run `hyper_call_login(api_url={target_origin!r})` "
+            f"(or `hyper-headless-cli login --api-url {target_origin}`) to authenticate for {target_origin}."
+        )
+    return target_origin, stored["accessToken"]
 
 
 def _http_raw_sync(
@@ -169,16 +242,13 @@ async def start_device_login(
     auth_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     resolved_api = _normalize_origin(
-        api_url or os.environ.get("HYPER_API_URL") or DEFAULT_HYPER_API_URL
+        _non_empty(api_url) or _non_empty(os.environ.get("HYPER_API_URL")) or DEFAULT_HYPER_API_URL
     )
+    raw_auth_url = _non_empty(auth_url) or _non_empty(os.environ.get("HYPER_AUTH_URL"))
     resolved_auth = (
-        _normalize_origin(auth_url)
-        if auth_url
-        else (
-            _normalize_origin(os.environ["HYPER_AUTH_URL"])
-            if os.environ.get("HYPER_AUTH_URL")
-            else await discover_auth_origin(resolved_api)
-        )
+        _normalize_origin(raw_auth_url)
+        if raw_auth_url
+        else await discover_auth_origin(resolved_api)
     )
 
     existing = load_stored_auth(auth_path)
@@ -313,22 +383,60 @@ async def list_active_sessions(
         headers={"Authorization": f"Bearer {token}", "Accept": "application/json"},
     )
     if status >= 400:
-        raise RuntimeError(f"Failed to list active sessions ({status}): {data}")
+        detail = data.get("error_description") or data.get("message") or data.get("error") or data
+        raise RuntimeError(f"Failed to list active sessions ({status}): {detail}")
     sessions = data.get("sessions")
     return list(sessions) if isinstance(sessions, list) else []
+
+
+class _McpHttpError(RuntimeError):
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
+
+
+def _parse_sse_json_messages(raw: str) -> List[Dict[str, Any]]:
+    messages: List[Dict[str, Any]] = []
+    for block in re.split(r"\r?\n\r?\n", raw):
+        lines = [ln[5:].lstrip() for ln in block.splitlines() if ln.startswith("data:")]
+        if not lines:
+            continue
+        joined = "\n".join(lines).strip()
+        if not joined:
+            continue
+        try:
+            parsed = json.loads(joined)
+        except Exception:
+            continue
+        if isinstance(parsed, list):
+            for item in parsed:
+                if isinstance(item, dict):
+                    messages.append(item)
+        elif isinstance(parsed, dict):
+            messages.append(parsed)
+    return messages
 
 
 class HyperLiteMcpClient:
     """Pure-stdlib Streamable HTTP MCP client talking to `hyper-lite`'s `/mcp`."""
 
     def __init__(self, url: str, access_token: str, client_name: str = "hermes") -> None:
+        _normalize_origin(url)
         self.url = url
         self._token = access_token
         self._client_name = client_name
         self._session_id: Optional[str] = None
+        self._protocol_version: Optional[str] = None
         self._next_id = 1
         self._initialized = False
+        self._init_lock = asyncio.Lock()
         self._cached_tools: Optional[List[Dict[str, Any]]] = None
+
+    def _reset_session(self) -> None:
+        self._initialized = False
+        self._session_id = None
+        self._protocol_version = None
+        self._cached_tools = None
 
     async def _post_rpc(self, payload: Dict[str, Any], expect_response: bool) -> Optional[Dict[str, Any]]:
         headers = {
@@ -338,6 +446,8 @@ class HyperLiteMcpClient:
         }
         if self._session_id:
             headers["Mcp-Session-Id"] = self._session_id
+        if self._protocol_version:
+            headers["MCP-Protocol-Version"] = self._protocol_version
         status, resp_headers, raw = await asyncio.to_thread(
             _http_raw_sync,
             self.url,
@@ -348,27 +458,26 @@ class HyperLiteMcpClient:
         if resp_headers.get("mcp-session-id"):
             self._session_id = resp_headers["mcp-session-id"]
         if status >= 400:
-            raise RuntimeError(f"Hyper MCP HTTP {status}: {raw}")
+            raise _McpHttpError(status, f"Hyper MCP HTTP {status}: {raw}")
         if not expect_response or status in (202, 204) or not raw.strip():
             return None
 
         ct = resp_headers.get("content-type", "").lower()
+        target_id = payload.get("id")
         msg: Optional[Dict[str, Any]] = None
         if "text/event-stream" in ct:
-            for block in raw.split("\n\n"):
-                lines = [ln[5:].lstrip() for ln in block.splitlines() if ln.startswith("data:")]
-                if not lines:
-                    continue
-                try:
-                    cand = json.loads("\n".join(lines))
-                    if isinstance(cand, dict) and ("result" in cand or "error" in cand):
-                        msg = cand
-                        break
-                except Exception:
-                    continue
+            candidates = _parse_sse_json_messages(raw)
+            msg = next((c for c in candidates if target_id is not None and c.get("id") == target_id), None)
+            if msg is None:
+                msg = next((c for c in candidates if "result" in c or "error" in c), None)
         else:
             parsed = json.loads(raw)
-            if isinstance(parsed, dict):
+            if isinstance(parsed, list):
+                dicts = [m for m in parsed if isinstance(m, dict)]
+                msg = next((m for m in dicts if target_id is not None and m.get("id") == target_id), None)
+                if msg is None:
+                    msg = next((m for m in dicts if "result" in m or "error" in m), None)
+            elif isinstance(parsed, dict):
                 msg = parsed
 
         if not msg:
@@ -381,58 +490,92 @@ class HyperLiteMcpClient:
     async def initialize(self) -> None:
         if self._initialized:
             return
-        rpc_id = self._next_id
-        self._next_id += 1
-        await self._post_rpc(
-            {
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "method": "initialize",
-                "params": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {},
-                    "clientInfo": {"name": self._client_name, "version": "0.2.0"},
-                },
-            },
-            True,
-        )
-        await self._post_rpc(
-            {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
-            False,
-        )
-        self._initialized = True
+        async with self._init_lock:
+            if self._initialized:
+                return
+            try:
+                rpc_id = self._next_id
+                self._next_id += 1
+                init_msg = await self._post_rpc(
+                    {
+                        "jsonrpc": "2.0",
+                        "id": rpc_id,
+                        "method": "initialize",
+                        "params": {
+                            "protocolVersion": REQUESTED_MCP_PROTOCOL_VERSION,
+                            "capabilities": {},
+                            "clientInfo": {"name": self._client_name, "version": "0.2.0"},
+                        },
+                    },
+                    True,
+                )
+                init_res = (init_msg or {}).get("result") or {}
+                negotiated = init_res.get("protocolVersion") if isinstance(init_res, dict) else None
+                self._protocol_version = (
+                    negotiated.strip()
+                    if isinstance(negotiated, str) and negotiated.strip()
+                    else REQUESTED_MCP_PROTOCOL_VERSION
+                )
+                await self._post_rpc(
+                    {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
+                    False,
+                )
+                self._initialized = True
+            except Exception:
+                self._reset_session()
+                raise
+
+    async def _with_session_retry(self, op: Callable[[], Awaitable[Any]]) -> Any:
+        if not self._initialized:
+            await self.initialize()
+        active_sid = self._session_id
+        try:
+            return await op()
+        except _McpHttpError as exc:
+            if exc.status == 404:
+                async with self._init_lock:
+                    if self._session_id == active_sid:
+                        self._reset_session()
+                await self.initialize()
+                return await op()
+            raise
 
     async def list_tools(self, refresh: bool = False) -> List[Dict[str, Any]]:
-        if not self._initialized:
-            await self.initialize()
-        if not refresh and self._cached_tools is not None:
+        if not refresh and self._initialized and self._cached_tools is not None:
             return list(self._cached_tools)
-        rpc_id = self._next_id
-        self._next_id += 1
-        msg = await self._post_rpc(
-            {"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": {}},
-            True,
-        )
-        tools = ((msg or {}).get("result") or {}).get("tools") or []
-        self._cached_tools = list(tools)
-        return list(self._cached_tools)
+
+        async def _op() -> List[Dict[str, Any]]:
+            if not refresh and self._cached_tools is not None:
+                return list(self._cached_tools)
+            rpc_id = self._next_id
+            self._next_id += 1
+            msg = await self._post_rpc(
+                {"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": {}},
+                True,
+            )
+            tools = ((msg or {}).get("result") or {}).get("tools") or []
+            self._cached_tools = list(tools)
+            return list(self._cached_tools)
+
+        return await self._with_session_retry(_op)
 
     async def call_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        if not self._initialized:
-            await self.initialize()
-        rpc_id = self._next_id
-        self._next_id += 1
-        msg = await self._post_rpc(
-            {
-                "jsonrpc": "2.0",
-                "id": rpc_id,
-                "method": "tools/call",
-                "params": {"name": name, "arguments": arguments or {}},
-            },
-            True,
-        )
-        res = (msg or {}).get("result")
-        return res if isinstance(res, dict) else {"content": [{"type": "text", "text": ""}]}
+        async def _op() -> Dict[str, Any]:
+            rpc_id = self._next_id
+            self._next_id += 1
+            msg = await self._post_rpc(
+                {
+                    "jsonrpc": "2.0",
+                    "id": rpc_id,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments or {}},
+                },
+                True,
+            )
+            res = (msg or {}).get("result")
+            return res if isinstance(res, dict) else {"content": [{"type": "text", "text": ""}]}
+
+        return await self._with_session_retry(_op)
 
 
 @dataclass
@@ -487,7 +630,13 @@ class HyperCallBridge:
         self.ready_event = asyncio.Event()
         self._active_turns: Dict[str, Tuple[TurnContext, asyncio.Task[Any]]] = {}
         self._reader_task: Optional[asyncio.Task[Any]] = None
+        self._stderr_task: Optional[asyncio.Task[Any]] = None
+        self._stderr_tail: Deque[str] = deque(maxlen=25)
         self._write_lock = asyncio.Lock()
+
+    @property
+    def last_stderr(self) -> str:
+        return "\n".join(self._stderr_tail)
 
     @classmethod
     async def connect(
@@ -507,14 +656,41 @@ class HyperCallBridge:
         cwd: Optional[str] = None,
         ready_timeout: float = 15.0,
     ) -> "HyperCallBridge":
+        raw_api_url = _non_empty(api_url)
+        validated_api_url = _normalize_origin(raw_api_url) if raw_api_url else None
+        raw_mcp_url = _non_empty(mcp_url)
+        validated_mcp_origin = _normalize_origin(raw_mcp_url) if raw_mcp_url else None
+        explicit_token = _non_empty(access_token)
+
+        mcp: Optional[HyperLiteMcpClient] = None
+        if explicit_token:
+            env_api = _non_empty(os.environ.get("HYPER_API_URL"))
+            target_origin = (
+                validated_api_url
+                or (_normalize_origin(env_api) if env_api else None)
+                or DEFAULT_HYPER_API_URL
+            )
+            resolved_mcp_url = raw_mcp_url or f"{target_origin}/mcp"
+            mcp = HyperLiteMcpClient(resolved_mcp_url, explicit_token, client_name=name.lower())
+        else:
+            creds = resolve_access_token(api_url=validated_api_url, auth_path=auth_path)
+            if creds:
+                origin, tok = creds
+                if validated_mcp_origin and validated_mcp_origin != origin:
+                    raise ValueError(
+                        f"Refusing to send stored Hyper credentials for {origin} to different MCP origin {validated_mcp_origin}."
+                    )
+                resolved_mcp_url = raw_mcp_url or f"{origin}/mcp"
+                mcp = HyperLiteMcpClient(resolved_mcp_url, tok, client_name=name.lower())
+
         args: List[str] = []
         if config_path:
             args.extend(["--config", config_path])
         if auth_path:
             args.extend(["--auth-file", auth_path])
         args.extend(["join", "--stdio-bridge", "--shutdown-on-stdin-close", "--name", name])
-        if api_url:
-            args.extend(["--api-url", api_url])
+        if validated_api_url:
+            args.extend(["--api-url", validated_api_url])
         if session_id:
             args.extend(["--session-id", session_id])
         if meeting_code:
@@ -535,20 +711,30 @@ class HyperCallBridge:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=valid_cwd,
+            limit=SUBPROCESS_STREAM_LIMIT,
         )
 
-        mcp: Optional[HyperLiteMcpClient] = None
-        if mcp_url and access_token:
-            mcp = HyperLiteMcpClient(mcp_url, access_token, client_name=name.lower())
-        else:
-            creds = resolve_access_token(api_url=api_url, auth_path=auth_path)
-            if creds:
-                origin, tok = creds
-                mcp = HyperLiteMcpClient(f"{origin}/mcp", tok, client_name=name.lower())
-
         bridge = cls(proc, mcp, on_prompt)
+        bridge._stderr_task = asyncio.create_task(bridge._stderr_loop())
         bridge._reader_task = asyncio.create_task(bridge._read_loop())
-        await asyncio.wait_for(bridge.ready_event.wait(), timeout=ready_timeout)
+
+        try:
+            await asyncio.wait_for(bridge.ready_event.wait(), timeout=ready_timeout)
+        except BaseException:
+            await bridge.disconnect()
+            raise
+
+        if bridge.phase == "closed" or not bridge.session_id:
+            if bridge._stderr_task is not None:
+                try:
+                    await asyncio.wait_for(bridge._stderr_task, timeout=1.0)
+                except Exception:
+                    pass
+            stderr_tail = bridge.last_stderr
+            returncode = bridge._proc.returncode
+            await bridge.disconnect()
+            detail = stderr_tail or f"exit_code={returncode}"
+            raise RuntimeError(f"hyper-headless-cli exited before joining call ({detail})")
 
         if mcp is not None:
             try:
@@ -556,14 +742,36 @@ class HyperCallBridge:
             except Exception:
                 bridge.meeting_tools = []
 
+        if bridge.phase == "closed":
+            stderr_tail = bridge.last_stderr
+            await bridge.disconnect()
+            raise RuntimeError(
+                f"hyper-headless-cli exited while initializing MCP tools ({stderr_tail or 'closed'})"
+            )
+
         return bridge
 
     async def send_command(self, cmd: Dict[str, Any]) -> None:
-        if self._proc.stdin is None or self._proc.stdin.is_closing():
+        if (
+            self._proc.stdin is None
+            or self._proc.stdin.is_closing()
+            or self._proc.returncode is not None
+        ):
             return
         async with self._write_lock:
-            self._proc.stdin.write((json.dumps(cmd, separators=(",", ":")) + "\n").encode("utf-8"))
-            await self._proc.stdin.drain()
+            if (
+                self._proc.stdin is None
+                or self._proc.stdin.is_closing()
+                or self._proc.returncode is not None
+            ):
+                return
+            try:
+                self._proc.stdin.write(
+                    (json.dumps(cmd, separators=(",", ":")) + "\n").encode("utf-8")
+                )
+                await self._proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError, OSError):
+                return
 
     async def say(self, text: str) -> None:
         if text.strip():
@@ -580,11 +788,37 @@ class HyperCallBridge:
             return turn
         return None
 
-    async def _read_loop(self) -> None:
-        assert self._proc.stdout is not None
+    async def _stderr_loop(self) -> None:
+        if self._proc.stderr is None:
+            return
         try:
             while True:
-                raw = await self._proc.stdout.readline()
+                try:
+                    raw = await self._proc.stderr.readline()
+                except ValueError:
+                    # Single line exceeded stream limit; drain chunk so the pipe never stalls.
+                    raw = await self._proc.stderr.read(65536)
+                if not raw:
+                    break
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                if line.strip():
+                    self._stderr_tail.append(line)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+
+    async def _read_loop(self) -> None:
+        assert self._proc.stdout is not None
+        cancelled = False
+        try:
+            while True:
+                try:
+                    raw = await self._proc.stdout.readline()
+                except ValueError:
+                    # Drop an oversized unparseable stdout line without killing the bridge.
+                    _ = await self._proc.stdout.read(65536)
+                    continue
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").strip()
@@ -611,11 +845,20 @@ class HyperCallBridge:
                     self._start_task(ev)
                 elif ev_type == "ended":
                     break
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
             self.phase = "closed"
-            for turn, _task in list(self._active_turns.values()):
+            for turn, task in list(self._active_turns.values()):
                 turn.cancel_event.set()
+                task.cancel()
             self._active_turns.clear()
+            if not cancelled and self._proc.returncode is None:
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                except Exception:
+                    pass
             self.ready_event.set()
 
     def _start_task(self, ev: Dict[str, Any]) -> None:
@@ -634,8 +877,19 @@ class HyperCallBridge:
             self.phase = "working"
             try:
                 answer = await self._on_prompt(turn)
-                if not turn.cancel_event.is_set() and answer and not turn._emitted_answer:
-                    await turn.emit_answer(answer)
+                if not turn.cancel_event.is_set() and not turn._emitted_answer:
+                    if isinstance(answer, str) and answer.strip():
+                        await turn.emit_answer(answer)
+                    else:
+                        await self.send_command(
+                            {
+                                "type": "task_failed",
+                                "task_id": task_id,
+                                "error": "Agent returned an empty response.",
+                            }
+                        )
+            except asyncio.CancelledError:
+                raise
             except Exception as exc:
                 if not turn.cancel_event.is_set() and not turn._emitted_answer:
                     await self.send_command({"type": "task_failed", "task_id": task_id, "error": str(exc)})
@@ -648,23 +902,54 @@ class HyperCallBridge:
         self._active_turns[task_id] = (turn, task)
 
     async def disconnect(self) -> None:
+        self.phase = "closed"
+        turn_tasks = []
         for turn, task in list(self._active_turns.values()):
             turn.cancel_event.set()
             task.cancel()
+            turn_tasks.append(task)
         self._active_turns.clear()
+        if turn_tasks:
+            await asyncio.gather(*turn_tasks, return_exceptions=True)
+
         try:
             await self.send_command({"type": "leave"})
             if self._proc.stdin and not self._proc.stdin.is_closing():
                 self._proc.stdin.close()
         except Exception:
             pass
-        try:
-            await asyncio.wait_for(self._proc.wait(), timeout=2.5)
-        except Exception:
+
+        if self._proc.returncode is None:
             try:
-                self._proc.terminate()
-            except ProcessLookupError:
+                await asyncio.wait_for(self._proc.wait(), timeout=2.5)
+            except asyncio.TimeoutError:
+                try:
+                    self._proc.terminate()
+                except ProcessLookupError:
+                    pass
+                try:
+                    await asyncio.wait_for(self._proc.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    try:
+                        self._proc.kill()
+                    except ProcessLookupError:
+                        pass
+                    try:
+                        await self._proc.wait()
+                    except Exception:
+                        pass
+            except Exception:
                 pass
-        if self._reader_task:
-            self._reader_task.cancel()
-        self.phase = "closed"
+
+        for bg_task in (self._reader_task, self._stderr_task):
+            if bg_task is not None and not bg_task.done():
+                bg_task.cancel()
+                try:
+                    await bg_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+        self._reader_task = None
+        self._stderr_task = None
+        self.ready_event.set()

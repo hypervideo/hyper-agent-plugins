@@ -19,7 +19,7 @@
  *    (exposes `hyper_call_wait_for_request` for polling incoming turns).
  */
 import { createInterface } from "node:readline";
-import { listActiveCallSessions, loadStoredAuth, pollDeviceLogin, startDeviceLogin, } from "./auth.js";
+import { listActiveCallSessions, pollDeviceLogin, resolveHyperAccessToken, startDeviceLogin, } from "./auth.js";
 import { isPluginCachePath, queueIntoCodexThread, resolveActiveCodexSession, } from "./codex-queue.js";
 import { HyperCallSession, } from "./session.js";
 function textResult(data) {
@@ -219,7 +219,11 @@ export class HyperMcpServer {
     pendingTurns = new Map();
     unconsumedTurnIds = [];
     waiters = [];
+    activeWaits = new Map();
     rl = null;
+    closed = false;
+    joinGeneration = 0;
+    joinQueue = Promise.resolve();
     pendingLogin = null;
     activeJoinCwd;
     pinnedCodexSession = null;
@@ -249,18 +253,39 @@ export class HyperMcpServer {
             void this.handleMessage(msg);
         });
         this.rl.on("close", () => {
-            this.close();
+            void this.close();
         });
     }
-    close() {
-        this.cleanupSession("MCP server closed");
+    cancelPendingLogin() {
+        if (this.pendingLogin) {
+            this.pendingLogin.controller.abort();
+            this.pendingLogin = null;
+        }
+    }
+    async close() {
+        this.closed = true;
+        this.joinGeneration += 1;
+        this.cancelPendingLogin();
         if (this.rl) {
             this.rl.close();
             this.rl = null;
         }
+        await this.cleanupSession("MCP server closed");
     }
-    async joinCall(args = {}) {
-        this.cleanupSession("Replaced by new Hyper call connection");
+    joinCall(args = {}) {
+        const gen = ++this.joinGeneration;
+        const run = this.joinQueue.then(() => this.joinCallSerialized(gen, args), () => this.joinCallSerialized(gen, args));
+        this.joinQueue = run.then(() => undefined, () => undefined);
+        return run;
+    }
+    async joinCallSerialized(gen, args) {
+        if (this.closed || gen !== this.joinGeneration) {
+            throw new Error("Hyper call join was superseded or server closed.");
+        }
+        await this.cleanupSession("Replaced by new Hyper call connection");
+        if (this.closed || gen !== this.joinGeneration) {
+            throw new Error("Hyper call join was superseded or server closed.");
+        }
         if (this.options.mode === "codex-queue") {
             this.pinnedCodexSession = resolveActiveCodexSession(args.cwd ?? this.options.defaultCwd);
             const rawCwd = args.cwd ?? this.options.defaultCwd ?? process.cwd();
@@ -287,15 +312,22 @@ export class HyperMcpServer {
             cwd: this.activeJoinCwd,
             log: this.log,
             onReady: (info) => {
+                if (this.closed || gen !== this.joinGeneration) {
+                    return;
+                }
                 this.remoteTools = info.tools.filter((t) => !RESERVED_TOOL_NAMES.has(t.name));
                 this.sendNotification("notifications/tools/list_changed", {});
             },
             onPrompt: (turn) => this.handleIncomingTurn(turn),
         });
+        if (this.closed || gen !== this.joinGeneration) {
+            await session.disconnect();
+            throw new Error("Hyper call join was cancelled or superseded while connecting.");
+        }
         this.session = session;
         session.on("close", (_code, reason) => {
             if (this.session === session) {
-                this.cleanupSession(reason || "Call closed", false);
+                void this.cleanupSession(reason || "Call closed", false);
                 this.sendNotification("notifications/tools/list_changed", {});
                 if (this.options.mode === "claude-channel") {
                     this.sendNotification("notifications/claude/channel", {
@@ -316,25 +348,32 @@ export class HyperMcpServer {
     handleIncomingTurn(context) {
         const turnId = context.taskId;
         return new Promise((resolve, reject) => {
-            const pending = {
-                turnId,
-                context,
-                receivedAt: new Date().toISOString(),
-                resolve,
-                reject,
-            };
-            this.pendingTurns.set(turnId, pending);
             const onAbort = () => {
                 if (this.pendingTurns.delete(turnId)) {
                     this.unconsumedTurnIds = this.unconsumedTurnIds.filter((id) => id !== turnId);
                     reject(new Error("Call ended before task completed"));
                 }
             };
+            const pending = {
+                turnId,
+                context,
+                receivedAt: new Date().toISOString(),
+                resolve,
+                reject,
+                cleanup: () => {
+                    context.signal.removeEventListener("abort", onAbort);
+                },
+            };
+            this.pendingTurns.set(turnId, pending);
             context.signal.addEventListener("abort", onAbort, { once: true });
             if (this.options.mode === "standard") {
                 const waiter = this.waiters.shift();
                 if (waiter) {
                     clearTimeout(waiter.timer);
+                    const state = this.activeWaits.get(waiter.requestId);
+                    if (state) {
+                        state.waiter = null;
+                    }
                     waiter.resolve(pending);
                 }
                 else {
@@ -354,21 +393,29 @@ export class HyperMcpServer {
                 });
             }
             else if (this.options.mode === "codex-queue") {
-                queueIntoCodexThread({
+                void queueIntoCodexThread({
                     resolved: this.pinnedCodexSession,
                     turnId,
                     prompt: context.prompt,
                     fallbackCwd: this.activeJoinCwd,
                     log: this.log,
+                }).catch((err) => {
+                    const error = err instanceof Error ? err : new Error(String(err));
+                    if (this.pendingTurns.delete(turnId)) {
+                        this.unconsumedTurnIds = this.unconsumedTurnIds.filter((id) => id !== turnId);
+                        pending.cleanup();
+                        reject(error);
+                    }
                 });
             }
         });
     }
-    cleanupSession(reason, disconnect = true) {
+    async cleanupSession(reason, disconnect = true) {
         const session = this.session;
         this.session = null;
         this.remoteTools = [];
         for (const [, pending] of this.pendingTurns) {
+            pending.cleanup();
             pending.reject(new Error(reason));
         }
         this.pendingTurns.clear();
@@ -376,10 +423,14 @@ export class HyperMcpServer {
         while (this.waiters.length > 0) {
             const waiter = this.waiters.shift();
             clearTimeout(waiter.timer);
+            const state = this.activeWaits.get(waiter.requestId);
+            if (state) {
+                state.waiter = null;
+            }
             waiter.resolve(null);
         }
         if (disconnect && session) {
-            session.disconnect();
+            await session.disconnect();
         }
     }
     write(msg) {
@@ -441,7 +492,24 @@ export class HyperMcpServer {
             });
             return;
         }
-        if (method === "notifications/initialized" || method === "notifications/cancelled") {
+        if (method === "notifications/initialized") {
+            return;
+        }
+        if (method === "notifications/cancelled") {
+            const requestId = params?.requestId;
+            if (requestId !== undefined) {
+                const state = this.activeWaits.get(requestId);
+                if (state) {
+                    state.cancelled = true;
+                    if (state.waiter) {
+                        const waiter = state.waiter;
+                        state.waiter = null;
+                        this.waiters = this.waiters.filter((w) => w !== waiter);
+                        clearTimeout(waiter.timer);
+                        waiter.resolve(null);
+                    }
+                }
+            }
             return;
         }
         if (method === "ping" && id !== undefined) {
@@ -460,7 +528,7 @@ export class HyperMcpServer {
                 ? params.arguments
                 : {};
             try {
-                const result = await this.dispatchTool(name, args);
+                const result = await this.dispatchTool(name, args, id);
                 this.sendResult(id, result);
             }
             catch (err) {
@@ -490,29 +558,37 @@ export class HyperMcpServer {
         const first = this.pendingTurns.values().next();
         return first.done ? null : first.value;
     }
-    async dispatchTool(name, args) {
+    async dispatchTool(name, args, requestId) {
         switch (name) {
             case "hyper_call_login": {
                 const apiUrl = typeof args.api_url === "string" ? args.api_url : undefined;
                 const authUrl = typeof args.auth_url === "string" ? args.auth_url : undefined;
                 const wait = args.wait === true;
+                this.cancelPendingLogin();
                 const start = await startDeviceLogin({
                     apiUrl,
                     authUrl,
                     authPath: this.options.authPath,
                 });
+                const controller = new AbortController();
                 const pending = {
                     start,
+                    controller,
                     completed: false,
                     error: null,
                     promise: Promise.resolve(),
                 };
-                pending.promise = pollDeviceLogin(start, { authPath: this.options.authPath })
+                pending.promise = pollDeviceLogin(start, {
+                    authPath: this.options.authPath,
+                    signal: controller.signal,
+                })
                     .then(() => {
                     pending.completed = true;
                 })
                     .catch((err) => {
-                    pending.error = err instanceof Error ? err.message : String(err);
+                    if (!controller.signal.aborted) {
+                        pending.error = err instanceof Error ? err.message : String(err);
+                    }
                 });
                 this.pendingLogin = pending;
                 if (wait) {
@@ -570,7 +646,15 @@ export class HyperMcpServer {
                 });
             }
             case "hyper_call_status": {
-                const storedAuth = loadStoredAuth(this.options.authPath);
+                let signedIn = false;
+                let authError = null;
+                try {
+                    signedIn = resolveHyperAccessToken({ authPath: this.options.authPath }) !== null;
+                }
+                catch (err) {
+                    signedIn = false;
+                    authError = err instanceof Error ? err.message : String(err);
+                }
                 const pending = [...this.pendingTurns.values()].map((t) => ({
                     turn_id: t.turnId,
                     speaker: t.context.speaker,
@@ -579,7 +663,8 @@ export class HyperMcpServer {
                 }));
                 return textResult({
                     connected: this.isConnected(),
-                    signedIn: storedAuth !== null && storedAuth.expiresAtMs > Date.now(),
+                    signedIn,
+                    ...(authError ? { authError } : {}),
                     pendingLogin: this.pendingLogin && !this.pendingLogin.completed && !this.pendingLogin.error
                         ? {
                             userCode: this.pendingLogin.start.userCode,
@@ -607,7 +692,9 @@ export class HyperMcpServer {
                 if (!this.isConnected()) {
                     throw new Error("Not connected to a Hyper call. Call `hyper_call_join` first.");
                 }
-                const rawTimeout = typeof args.timeout_ms === "number" ? args.timeout_ms : 30_000;
+                const rawTimeout = typeof args.timeout_ms === "number" && Number.isFinite(args.timeout_ms)
+                    ? args.timeout_ms
+                    : 30_000;
                 const timeoutMs = Math.max(100, Math.min(120_000, rawTimeout));
                 while (this.unconsumedTurnIds.length > 0) {
                     const nextId = this.unconsumedTurnIds.shift();
@@ -622,17 +709,40 @@ export class HyperMcpServer {
                         });
                     }
                 }
-                const awaited = await new Promise((resolve) => {
-                    const waiter = {
-                        resolve,
-                        timer: setTimeout(() => {
-                            this.waiters = this.waiters.filter((w) => w !== waiter);
-                            resolve(null);
-                        }, timeoutMs),
-                    };
-                    waiter.timer.unref?.();
-                    this.waiters.push(waiter);
-                });
+                const waitState = { waiter: null, cancelled: false };
+                this.activeWaits.set(requestId, waitState);
+                let awaited = null;
+                try {
+                    awaited = await new Promise((resolve) => {
+                        const waiter = {
+                            requestId,
+                            resolve,
+                            timer: setTimeout(() => {
+                                waitState.waiter = null;
+                                this.waiters = this.waiters.filter((w) => w !== waiter);
+                                resolve(null);
+                            }, timeoutMs),
+                        };
+                        waiter.timer.unref?.();
+                        waitState.waiter = waiter;
+                        this.waiters.push(waiter);
+                    });
+                }
+                finally {
+                    this.activeWaits.delete(requestId);
+                }
+                if (waitState.cancelled) {
+                    if (awaited &&
+                        this.pendingTurns.has(awaited.turnId) &&
+                        !this.unconsumedTurnIds.includes(awaited.turnId)) {
+                        this.unconsumedTurnIds.unshift(awaited.turnId);
+                    }
+                    return textResult({
+                        has_request: false,
+                        cancelled: true,
+                        connected: this.isConnected(),
+                    });
+                }
                 if (!awaited) {
                     return textResult({
                         has_request: false,
@@ -673,6 +783,7 @@ export class HyperMcpServer {
                 }
                 this.pendingTurns.delete(turn.turnId);
                 this.unconsumedTurnIds = this.unconsumedTurnIds.filter((id) => id !== turn.turnId);
+                turn.cleanup();
                 turn.resolve({ answer: rawAnswer, tileSummary });
                 return textResult({ ok: true, turn_id: turn.turnId });
             }
@@ -706,7 +817,8 @@ export class HyperMcpServer {
                 };
             }
             case "hyper_call_leave": {
-                this.cleanupSession("Left call by user request");
+                this.joinGeneration += 1;
+                await this.cleanupSession("Left call by user request");
                 this.sendNotification("notifications/tools/list_changed", {});
                 return textResult({ disconnected: true });
             }

@@ -32,13 +32,17 @@ export declare class HyperLiteMcpClient {
     private readonly clientVersion;
     private readonly fetchImpl;
     private sessionId;
+    private protocolVersion;
     private nextId;
     private initialized;
+    private initPromise;
     private cachedTools;
     constructor(options: HyperLiteMcpClientOptions);
     get mcpUrl(): string;
+    private resetSessionState;
     private postRpc;
     initialize(): Promise<void>;
+    private withSessionRetry;
     listTools(options?: {
         readonly refresh?: boolean;
     }): Promise<readonly McpToolDefinition[]>;

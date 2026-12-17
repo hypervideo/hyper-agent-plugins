@@ -6,6 +6,15 @@
  * Replaces the retired gateway WebSocket MCP tunnel so chat, canvas, docs, and
  * meeting context tools flow straight through Hyper's canonical MCP surface.
  */
+import { normalizeOrigin } from "./auth.js";
+const REQUESTED_MCP_PROTOCOL_VERSION = "2025-06-18";
+class McpHttpError extends Error {
+    status;
+    constructor(status, message) {
+        super(message);
+        this.status = status;
+    }
+}
 function parseSseJsonMessages(raw) {
     const results = [];
     for (const block of raw.split(/\r?\n\r?\n/)) {
@@ -20,7 +29,14 @@ function parseSseJsonMessages(raw) {
             continue;
         try {
             const parsed = JSON.parse(joined);
-            if (parsed && typeof parsed === "object") {
+            if (Array.isArray(parsed)) {
+                for (const item of parsed) {
+                    if (item && typeof item === "object") {
+                        results.push(item);
+                    }
+                }
+            }
+            else if (parsed && typeof parsed === "object") {
                 results.push(parsed);
             }
         }
@@ -37,10 +53,13 @@ export class HyperLiteMcpClient {
     clientVersion;
     fetchImpl;
     sessionId = null;
+    protocolVersion = null;
     nextId = 1;
     initialized = false;
+    initPromise = null;
     cachedTools = null;
     constructor(options) {
+        normalizeOrigin(options.url);
         this.url = options.url;
         this.accessToken = options.accessToken;
         this.clientName = options.clientName ?? "hyper-agent-plugin";
@@ -50,6 +69,12 @@ export class HyperLiteMcpClient {
     get mcpUrl() {
         return this.url;
     }
+    resetSessionState() {
+        this.initialized = false;
+        this.sessionId = null;
+        this.protocolVersion = null;
+        this.cachedTools = null;
+    }
     async postRpc(body, expectResponse) {
         const headers = {
             authorization: `Bearer ${this.accessToken}`,
@@ -58,6 +83,9 @@ export class HyperLiteMcpClient {
         };
         if (this.sessionId) {
             headers["mcp-session-id"] = this.sessionId;
+        }
+        if (this.protocolVersion) {
+            headers["mcp-protocol-version"] = this.protocolVersion;
         }
         const res = await this.fetchImpl(this.url, {
             method: "POST",
@@ -70,7 +98,7 @@ export class HyperLiteMcpClient {
         }
         if (!res.ok) {
             const text = await res.text().catch(() => "");
-            throw new Error(`Hyper MCP HTTP ${res.status}: ${text || res.statusText}`);
+            throw new McpHttpError(res.status, `Hyper MCP HTTP ${res.status}: ${text || res.statusText}`);
         }
         if (!expectResponse || res.status === 202 || res.status === 204) {
             return null;
@@ -90,7 +118,10 @@ export class HyperLiteMcpClient {
         else {
             const parsed = JSON.parse(raw);
             if (Array.isArray(parsed)) {
-                message = parsed.find((m) => m.id === body.id);
+                const items = parsed.filter((m) => Boolean(m && typeof m === "object"));
+                message =
+                    items.find((m) => m.id === body.id) ??
+                        items.find((m) => "result" in m || "error" in m);
             }
             else if (parsed && typeof parsed === "object") {
                 message = parsed;
@@ -108,65 +139,107 @@ export class HyperLiteMcpClient {
     async initialize() {
         if (this.initialized)
             return;
-        await this.postRpc({
-            jsonrpc: "2.0",
-            id: this.nextId++,
-            method: "initialize",
-            params: {
-                protocolVersion: "2024-11-05",
-                capabilities: {},
-                clientInfo: {
-                    name: this.clientName,
-                    version: this.clientVersion,
+        if (this.initPromise) {
+            return await this.initPromise;
+        }
+        const run = (async () => {
+            const initMsg = await this.postRpc({
+                jsonrpc: "2.0",
+                id: this.nextId++,
+                method: "initialize",
+                params: {
+                    protocolVersion: REQUESTED_MCP_PROTOCOL_VERSION,
+                    capabilities: {},
+                    clientInfo: {
+                        name: this.clientName,
+                        version: this.clientVersion,
+                    },
                 },
-            },
-        }, true);
-        await this.postRpc({
-            jsonrpc: "2.0",
-            method: "notifications/initialized",
-            params: {},
-        }, false);
-        this.initialized = true;
+            }, true);
+            const initResult = initMsg?.result;
+            this.protocolVersion =
+                typeof initResult?.protocolVersion === "string" && initResult.protocolVersion.trim()
+                    ? initResult.protocolVersion.trim()
+                    : REQUESTED_MCP_PROTOCOL_VERSION;
+            await this.postRpc({
+                jsonrpc: "2.0",
+                method: "notifications/initialized",
+                params: {},
+            }, false);
+            this.initialized = true;
+        })();
+        this.initPromise = run;
+        try {
+            await run;
+        }
+        catch (err) {
+            this.resetSessionState();
+            throw err;
+        }
+        finally {
+            if (this.initPromise === run) {
+                this.initPromise = null;
+            }
+        }
+    }
+    async withSessionRetry(operation) {
+        if (!this.initialized) {
+            await this.initialize();
+        }
+        const activeSessionId = this.sessionId;
+        try {
+            return await operation();
+        }
+        catch (err) {
+            if (err instanceof McpHttpError && err.status === 404) {
+                if (this.sessionId === activeSessionId) {
+                    this.resetSessionState();
+                }
+                await this.initialize();
+                return await operation();
+            }
+            throw err;
+        }
     }
     async listTools(options) {
-        if (!this.initialized) {
-            await this.initialize();
-        }
-        if (!options?.refresh && this.cachedTools !== null) {
+        if (!options?.refresh && this.initialized && this.cachedTools !== null) {
             return this.cachedTools;
         }
-        const msg = await this.postRpc({
-            jsonrpc: "2.0",
-            id: this.nextId++,
-            method: "tools/list",
-            params: {},
-        }, true);
-        const result = msg?.result;
-        this.cachedTools = Array.isArray(result?.tools) ? result.tools : [];
-        return this.cachedTools;
+        return await this.withSessionRetry(async () => {
+            if (!options?.refresh && this.cachedTools !== null) {
+                return this.cachedTools;
+            }
+            const msg = await this.postRpc({
+                jsonrpc: "2.0",
+                id: this.nextId++,
+                method: "tools/list",
+                params: {},
+            }, true);
+            const result = msg?.result;
+            this.cachedTools = Array.isArray(result?.tools) ? result.tools : [];
+            return this.cachedTools;
+        });
     }
     async callTool(name, args = {}) {
-        if (!this.initialized) {
-            await this.initialize();
-        }
-        const msg = await this.postRpc({
-            jsonrpc: "2.0",
-            id: this.nextId++,
-            method: "tools/call",
-            params: {
-                name,
-                arguments: args,
-            },
-        }, true);
-        const result = msg?.result;
-        if (!result || !Array.isArray(result.content)) {
-            return { content: [{ type: "text", text: JSON.stringify(result ?? {}) }] };
-        }
-        return result;
+        return await this.withSessionRetry(async () => {
+            const msg = await this.postRpc({
+                jsonrpc: "2.0",
+                id: this.nextId++,
+                method: "tools/call",
+                params: {
+                    name,
+                    arguments: args,
+                },
+            }, true);
+            const result = msg?.result;
+            if (!result || !Array.isArray(result.content)) {
+                return { content: [{ type: "text", text: JSON.stringify(result ?? {}) }] };
+            }
+            return result;
+        });
     }
     close() {
-        this.initialized = false;
-        this.cachedTools = null;
-        this.sessionId = null;
+        this.initPromise = null;
+        this.resetSessionState();
     }
 }

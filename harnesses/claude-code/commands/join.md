@@ -1,7 +1,7 @@
 ---
 description: Join your active Hyper video call from this Claude Code session via hyper-headless-cli
 argument-hint: [meeting-code]
-allowed-tools: mcp__hyper__hyper_call_join, mcp__hyper__hyper_call_login, mcp__hyper__hyper_call_status, mcp__hyper__hyper_call_sessions
+allowed-tools: mcp__plugin_hyper_hyper__hyper_call_join, mcp__plugin_hyper_hyper__hyper_call_login, mcp__plugin_hyper_hyper__hyper_call_status, mcp__plugin_hyper_hyper__hyper_call_sessions, mcp__hyper__hyper_call_join, mcp__hyper__hyper_call_login, mcp__hyper__hyper_call_status, mcp__hyper__hyper_call_sessions
 ---
 
 Connect this Claude Code session to the user's live Hyper video call using the `hyper_call_join` MCP tool:

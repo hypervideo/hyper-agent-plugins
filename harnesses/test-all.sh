@@ -18,7 +18,7 @@ for target in claude-code antigravity codex; do
 done
 
 echo "==> 2/7 OpenCode (@hypervideo/opencode-plugin)"
-(cd "$ROOT/harnesses/opencode" && rm -rf dist && "$TSC" -p tsconfig.build.json && "$TSC" -p tsconfig.json --noEmit && bun test tests)
+(cd "$ROOT/harnesses/opencode" && rm -rf dist && "$TSC" -p tsconfig.build.json --emitDeclarationOnly && bun build src/index.ts --target=node --format=esm --outfile=dist/index.js --external @opencode-ai/plugin --external zod >/dev/null && "$TSC" -p tsconfig.json --noEmit && bun test tests)
 
 echo "==> 3/7 Claude Code (harnesses/claude-code)"
 (cd "$ROOT/harnesses/claude-code" && bun test tests)

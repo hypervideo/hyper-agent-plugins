@@ -14,9 +14,9 @@ function usage() {
         "hyper-agent — connect coding-agent harnesses to live Hyper video calls via hyper-headless-cli",
         "",
         "Usage:",
-        "  hyper-agent claude-channel [--cwd <dir>] [--name <name>] [--title <title>] [--cli <path>]",
-        "  hyper-agent codex-plugin   [--cwd <dir>] [--name <name>] [--title <title>] [--cli <path>]",
-        "  hyper-agent mcp-server     [--cwd <dir>] [--name <name>] [--title <title>] [--cli <path>]",
+        "  hyper-agent claude-channel [--cwd <dir>] [--name <name>] [--title <title>] [--wake-name <alias>]... [--cli <path>]",
+        "  hyper-agent codex-plugin   [--cwd <dir>] [--name <name>] [--title <title>] [--wake-name <alias>]... [--cli <path>]",
+        "  hyper-agent mcp-server     [--cwd <dir>] [--name <name>] [--title <title>] [--wake-name <alias>]... [--cli <path>]",
     ].join("\n");
 }
 async function main(argv) {
@@ -28,6 +28,7 @@ async function main(argv) {
     if (sub === "claude-channel" || sub === "codex-plugin" || sub === "mcp-server") {
         let cwd = process.cwd();
         let cliBin;
+        const wakeNames = [];
         let name = sub === "claude-channel"
             ? "claude-code"
             : sub === "codex-plugin"
@@ -46,6 +47,11 @@ async function main(argv) {
                 name = rest[++i] ?? name;
             else if (arg === "--title")
                 title = rest[++i] ?? title;
+            else if (arg === "--wake-name") {
+                const wake = rest[++i]?.trim();
+                if (wake)
+                    wakeNames.push(wake);
+            }
             else if (arg === "--cli")
                 cliBin = rest[++i];
         }
@@ -59,21 +65,23 @@ async function main(argv) {
                 name,
                 title,
                 version: "0.2.0",
+                ...(wakeNames.length > 0 ? { wakeNames } : {}),
             },
             defaultCwd: cwd,
             cliBin,
         });
         server.start();
         await new Promise((resolve) => {
-            process.stdin.on("end", resolve);
-            process.on("SIGINT", () => {
-                server.close();
-                resolve();
-            });
-            process.on("SIGTERM", () => {
-                server.close();
-                resolve();
-            });
+            let shuttingDown = false;
+            const shutdown = () => {
+                if (shuttingDown)
+                    return;
+                shuttingDown = true;
+                void server.close().finally(resolve);
+            };
+            process.stdin.once("end", shutdown);
+            process.once("SIGINT", shutdown);
+            process.once("SIGTERM", shutdown);
         });
         return 0;
     }

@@ -18,6 +18,8 @@ import {
   listActiveCallSessions,
   loadStoredAuth,
   pollDeviceLogin,
+  resolveHyperAccessToken,
+  saveStoredAuth,
   startDeviceLogin,
 } from "../src/auth.js";
 import { inferCodexHome, resolveActiveCodexSession } from "../src/codex-queue.js";
@@ -138,6 +140,10 @@ describe("OAuth Device Flow + Active Sessions + Codex Queue", () => {
     const apiUrl = `http://127.0.0.1:${port}`;
 
     try {
+      assert.equal(
+        AGENT_OAUTH_SCOPES,
+        "calendars:read content:read content:write meetings:read meetings:write workspace-members:read workspaces:read",
+      );
       const start = await startDeviceLogin({ apiUrl, authPath });
       assert.equal(receivedScope, AGENT_OAUTH_SCOPES);
       assert.equal(start.userCode, "ABCD-EFGH");
@@ -153,6 +159,130 @@ describe("OAuth Device Flow + Active Sessions + Codex Queue", () => {
       assert.equal(sessions[0]?.meetingName, "Sprint Planning");
     } finally {
       await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
+  it("rejects cross-origin stored token usage, non-HTTPS non-loopback apiUrl, and treats whitespace apiUrl as unset", () => {
+    const dir = mkdtempSync(join(tmpdir(), "hyper-auth-origin-"));
+    tempDirs.push(dir);
+    const authPath = join(dir, "auth.json");
+
+    saveStoredAuth(
+      {
+        apiUrl: "https://api.prod.hyper.video",
+        authUrl: "https://auth.prod.hyper.video",
+        clientId: "client_1",
+        accessToken: "secret_prod_tok",
+        expiresAtMs: Date.now() + 60_000,
+      },
+      authPath,
+    );
+    assert.equal(statSync(authPath).mode & 0o777, 0o600);
+
+    // Same origin succeeds (and whitespace override is treated as unset).
+    process.env.HYPER_API_URL = "   ";
+    const same = resolveHyperAccessToken({ apiUrl: "   ", authPath });
+    assert.deepEqual(same, {
+      apiUrl: "https://api.prod.hyper.video",
+      accessToken: "secret_prod_tok",
+    });
+
+    // Different HTTPS origin MUST be rejected so stored token is never exfiltrated.
+    assert.throws(
+      () => resolveHyperAccessToken({ apiUrl: "https://evil.example.com", authPath }),
+      /Refusing to send stored Hyper credentials/,
+    );
+
+    // Non-HTTPS non-loopback URL MUST be rejected.
+    assert.throws(
+      () => resolveHyperAccessToken({ apiUrl: "http://evil.example.com", authPath }),
+      /Refusing insecure non-HTTPS/,
+    );
+  });
+
+  it("parses >4KB Codex rollout first lines, falls back to filename UUID, and sends task_failed when codex queue exits non-zero", async () => {
+    const codexHome = mkdtempSync(join(tmpdir(), "hyper-codex-large-"));
+    tempDirs.push(codexHome);
+    const sessionDir = join(codexHome, "sessions", "2026", "12", "17");
+    mkdirSync(sessionDir, { recursive: true });
+
+    const longThreadId = "11b26704-5645-7242-ba8d-ae922273c359";
+    const padding = "x".repeat(6000);
+    writeFileSync(
+      join(sessionDir, `rollout-2026-12-17T10-00-00-${longThreadId}.jsonl`),
+      `${JSON.stringify({
+        type: "session_meta",
+        payload: { padding, id: longThreadId, cwd: "/workspace/large-header" },
+      })}\n{"type":"other"}\n`,
+    );
+
+    const resolvedLarge = resolveActiveCodexSession("/workspace/large-header", codexHome);
+    assert.equal(resolvedLarge?.threadId, longThreadId);
+    assert.equal(resolvedLarge?.cwd, "/workspace/large-header");
+
+    // Corrupt/unparseable JSON header still falls back to UUID in rollout filename.
+    const fallbackHome = mkdtempSync(join(tmpdir(), "hyper-codex-fallback-"));
+    tempDirs.push(fallbackHome);
+    const fallbackDir = join(fallbackHome, "sessions", "2026", "12", "17");
+    mkdirSync(fallbackDir, { recursive: true });
+    const fallbackUuid = "22c36704-5645-7242-ba8d-ae922273c359";
+    writeFileSync(
+      join(fallbackDir, `rollout-2026-12-17T10-01-00-${fallbackUuid}.jsonl`),
+      "not-valid-json\n",
+    );
+    const resolvedFallback = resolveActiveCodexSession(undefined, fallbackHome);
+    assert.equal(resolvedFallback?.threadId, fallbackUuid);
+
+    // Non-zero exit from `codex queue` sends `task_failed` instead of wedging tile in Working...
+    const failingCodex = join(codexHome, "failing-codex.mjs");
+    writeFileSync(
+      failingCodex,
+      `#!/usr/bin/env node
+process.stderr.write("thread not found\\n");
+process.exit(2);
+`,
+    );
+    chmodSync(failingCodex, 0o755);
+    process.env.HYPER_CODEX_BIN = failingCodex;
+    process.env.CODEX_THREAD_ID = longThreadId;
+
+    env = new MockHeadlessEnv();
+    await env.start();
+    Object.assign(process.env, env.env);
+
+    const input = new PassThrough();
+    const output = new PassThrough();
+    const server = new HyperMcpServer({
+      mode: "codex-queue",
+      identity: { name: "codex", title: "Codex", version: "0.2.0" },
+      cliCommand: env.cliCommand,
+      mcpClient: null,
+      input,
+      output,
+      log: () => {},
+    });
+    server.start();
+
+    try {
+      await server.joinCall({});
+      const conn = await env.waitForConnection();
+      conn.emit({
+        type: "task_received",
+        task_id: "task-fail-1",
+        speaker_id: "p_owner",
+        speaker: "Robin",
+        request: "Run build",
+        recent_transcript: "",
+      });
+
+      const failedCmd = await conn.waitForCommand((c) => c.type === "task_failed");
+      assert.equal(failedCmd.type, "task_failed");
+      if (failedCmd.type === "task_failed") {
+        assert.equal(failedCmd.task_id, "task-fail-1");
+        assert.ok(failedCmd.error.includes("thread not found") || failedCmd.error.includes("exit code 2"));
+      }
+    } finally {
+      await server.close();
     }
   });
 

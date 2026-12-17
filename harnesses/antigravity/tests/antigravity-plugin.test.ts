@@ -101,6 +101,9 @@ describe("Antigravity (agy) Hyper plugin", () => {
       const conn = await env.waitForConnection();
       assert.ok(conn.argv.includes("--name"));
       assert.ok(conn.argv.includes("Antigravity"));
+      assert.ok(conn.argv.includes("--wake-name"));
+      assert.ok(conn.argv.includes("Anti Gravity"));
+      assert.ok(conn.argv.includes("Gemini"));
 
       const parsed = JSON.parse(
         (joinRes.result as { content: Array<{ text: string }> }).content[0]!.text,

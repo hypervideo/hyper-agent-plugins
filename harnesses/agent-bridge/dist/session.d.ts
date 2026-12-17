@@ -94,6 +94,7 @@ export declare class HyperCallSession extends EventEmitter {
     private _listenMode;
     private _wakeWordAvailable;
     private _tasks;
+    private receivedStateEvent;
     private constructor();
     static connect(options: HyperCallSessionOptions): Promise<HyperCallSession>;
     get phase(): SessionPhase;
@@ -111,7 +112,7 @@ export declare class HyperCallSession extends EventEmitter {
     /** Invokes a tool on `hyper-lite`'s canonical `/mcp` server (chat, canvas, docs, etc.). */
     callMeetingTool(name: string, args?: Record<string, unknown>): Promise<McpToolCallResult>;
     /** Gracefully leaves the call and shuts down `hyper-headless-cli`. */
-    disconnect(): void;
+    disconnect(): Promise<void>;
     private log;
     private buildSystemInstructions;
     private handleTask;

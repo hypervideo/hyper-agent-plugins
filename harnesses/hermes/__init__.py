@@ -18,6 +18,7 @@ try:
         TurnContext,
         list_active_sessions,
         poll_device_login,
+        resolve_access_token,
         start_device_login,
     )
 except ImportError:  # pragma: no cover - direct script loading
@@ -26,6 +27,7 @@ except ImportError:  # pragma: no cover - direct script loading
         TurnContext,
         list_active_sessions,
         poll_device_login,
+        resolve_access_token,
         start_device_login,
     )
 
@@ -46,6 +48,9 @@ class HyperPlatformAdapter:
         self._cli_bin = cli_bin
         self._cli_command = cli_command
         self._bridge: Optional[HyperCallBridge] = None
+        self._connect_lock = asyncio.Lock()
+        self._connect_gen = 0
+        self._login_task: Optional[asyncio.Task[Any]] = None
 
     def set_message_handler(
         self, handler: Callable[[Dict[str, Any]], Awaitable[Optional[str]]]
@@ -55,6 +60,38 @@ class HyperPlatformAdapter:
     @property
     def is_connected(self) -> bool:
         return self._bridge is not None and self._bridge.phase != "closed"
+
+    async def cancel_background_login(self) -> None:
+        task = self._login_task
+        self._login_task = None
+        if task is not None and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                pass
+
+    def start_background_login(
+        self, start: Dict[str, Any], *, auth_path: Optional[str] = None
+    ) -> asyncio.Task[Any]:
+        prev = self._login_task
+        if prev is not None and not prev.done():
+            prev.cancel()
+
+        task = asyncio.create_task(poll_device_login(start, auth_path=auth_path))
+        self._login_task = task
+
+        def _on_done(done_task: asyncio.Task[Any]) -> None:
+            if self._login_task is done_task:
+                self._login_task = None
+            if not done_task.cancelled():
+                # Consume exception to prevent "Task exception was never retrieved" warnings.
+                _ = done_task.exception()
+
+        task.add_done_callback(_on_done)
+        return task
 
     async def connect(
         self,
@@ -69,63 +106,89 @@ class HyperPlatformAdapter:
         cwd: Optional[str] = None,
         wait_ready_timeout: float = 15.0,
     ) -> Dict[str, Any]:
-        if self._bridge is not None:
-            await self._bridge.disconnect()
-            self._bridge = None
+        self._connect_gen += 1
+        gen = self._connect_gen
+        async with self._connect_lock:
+            if gen != self._connect_gen:
+                raise RuntimeError("Hyper call join was superseded before connecting.")
+            if self._bridge is not None:
+                prev = self._bridge
+                self._bridge = None
+                await prev.disconnect()
+            if gen != self._connect_gen:
+                raise RuntimeError("Hyper call join was superseded before connecting.")
 
-        async def _on_prompt(turn: TurnContext) -> Optional[str]:
-            if self._message_handler is None:
-                return "Hermes is connected, but no message handler is attached yet."
-            event = {
-                "platform": "hyper",
-                "task_id": turn.task_id,
-                "session_id": turn.session_id,
-                "speaker": turn.speaker,
-                "text": turn.prompt,
-                "recent_transcript": turn.recent_transcript,
-                "cancel_event": turn.cancel_event,
-                "turn": turn,
+            async def _on_prompt(turn: TurnContext) -> Optional[str]:
+                if self._message_handler is None:
+                    return "Hermes is connected, but no message handler is attached yet."
+                event = {
+                    "platform": "hyper",
+                    "task_id": turn.task_id,
+                    "session_id": turn.session_id,
+                    "speaker": turn.speaker,
+                    "text": turn.prompt,
+                    "recent_transcript": turn.recent_transcript,
+                    "cancel_event": turn.cancel_event,
+                    "turn": turn,
+                }
+                return await self._message_handler(event)
+
+            bridge = await HyperCallBridge.connect(
+                _on_prompt,
+                name="Hermes",
+                api_url=api_url,
+                meeting_code=meeting_code,
+                session_id=session_id,
+                config_path=config_path,
+                auth_path=auth_path,
+                cli_bin=self._cli_bin,
+                cli_command=self._cli_command,
+                mcp_url=mcp_url,
+                access_token=access_token,
+                cwd=cwd,
+                ready_timeout=wait_ready_timeout,
+            )
+            if gen != self._connect_gen:
+                await bridge.disconnect()
+                raise RuntimeError("Hyper call join was cancelled or superseded while connecting.")
+            self._bridge = bridge
+
+            return {
+                "connected": True,
+                "phase": bridge.phase,
+                "session_id": bridge.session_id,
+                "meeting_code": bridge.meeting_code,
+                "meeting_name": bridge.meeting_name,
+                "voice_enabled": bridge.voice_enabled,
+                "wake_word_available": bridge.wake_word_available,
+                "meeting_tools": [t.get("name") for t in bridge.meeting_tools],
             }
-            return await self._message_handler(event)
-
-        bridge = await HyperCallBridge.connect(
-            _on_prompt,
-            name="Hermes",
-            api_url=api_url,
-            meeting_code=meeting_code,
-            session_id=session_id,
-            config_path=config_path,
-            auth_path=auth_path,
-            cli_bin=self._cli_bin,
-            cli_command=self._cli_command,
-            mcp_url=mcp_url,
-            access_token=access_token,
-            cwd=cwd,
-            ready_timeout=wait_ready_timeout,
-        )
-        self._bridge = bridge
-
-        return {
-            "connected": True,
-            "phase": bridge.phase,
-            "session_id": bridge.session_id,
-            "meeting_code": bridge.meeting_code,
-            "meeting_name": bridge.meeting_name,
-            "voice_enabled": bridge.voice_enabled,
-            "wake_word_available": bridge.wake_word_available,
-            "meeting_tools": [t.get("name") for t in bridge.meeting_tools],
-        }
 
     async def disconnect(self) -> Dict[str, Any]:
-        if self._bridge is None:
-            return {"disconnected": False, "message": "Not connected to a Hyper call."}
-        await self._bridge.disconnect()
-        self._bridge = None
-        return {"disconnected": True}
+        self._connect_gen += 1
+        async with self._connect_lock:
+            if self._bridge is None:
+                return {"disconnected": False, "message": "Not connected to a Hyper call."}
+            prev = self._bridge
+            self._bridge = None
+            await prev.disconnect()
+            return {"disconnected": True}
+
+    async def shutdown(self) -> Dict[str, Any]:
+        await self.cancel_background_login()
+        return await self.disconnect()
 
     def status(self) -> Dict[str, Any]:
-        return {
+        signed_in = False
+        auth_error: Optional[str] = None
+        try:
+            signed_in = resolve_access_token() is not None
+        except Exception as exc:
+            signed_in = False
+            auth_error = str(exc)
+        res: Dict[str, Any] = {
             "connected": self.is_connected,
+            "signed_in": signed_in,
             "phase": self._bridge.phase if self._bridge else "closed",
             "session_id": self._bridge.session_id if self._bridge else None,
             "meeting_code": self._bridge.meeting_code if self._bridge else None,
@@ -135,6 +198,9 @@ class HyperPlatformAdapter:
                 t.get("name") for t in (self._bridge.meeting_tools if self._bridge else [])
             ],
         }
+        if auth_error:
+            res["auth_error"] = auth_error
+        return res
 
     async def say(self, text: str) -> Dict[str, Any]:
         if not self._bridge or self._bridge.phase == "closed":
@@ -173,6 +239,7 @@ def register(ctx: Any) -> HyperPlatformAdapter:
 
     if hasattr(ctx, "register_tool"):
         async def _login(args: Dict[str, Any], **_kwargs: Any) -> str:
+            await adapter.cancel_background_login()
             start = await start_device_login(
                 api_url=args.get("api_url"),
                 auth_url=args.get("auth_url"),
@@ -186,7 +253,7 @@ def register(ctx: Any) -> HyperPlatformAdapter:
                         "message": "Signed in to Hyper. You can now call `hyper_call_join` with no arguments.",
                     }
                 )
-            asyncio.create_task(poll_device_login(start))
+            adapter.start_background_login(start)
             return json.dumps(
                 {
                     "signed_in": False,
@@ -221,10 +288,6 @@ def register(ctx: Any) -> HyperPlatformAdapter:
 
         async def _say(args: Dict[str, Any], **_kwargs: Any) -> str:
             return json.dumps(await adapter.say(str(args.get("text") or "")))
-
-        async def _post_chat(args: Dict[str, Any], **_kwargs: Any) -> str:
-            res = await adapter.call_meeting_tool("post_chat", {"text": str(args.get("text") or "")})
-            return json.dumps(res)
 
         async def _call_tool(args: Dict[str, Any], **_kwargs: Any) -> str:
             name = str(args.get("name") or "").strip()
@@ -319,25 +382,11 @@ def register(ctx: Any) -> HyperPlatformAdapter:
             handler=_say,
         )
         ctx.register_tool(
-            name="hyper_post_chat",
-            toolset="hyper",
-            schema={
-                "name": "hyper_post_chat",
-                "description": "Post a message into the live Hyper video call chat via canonical Hyper MCP.",
-                "parameters": {
-                    "type": "object",
-                    "properties": {"text": {"type": "string"}},
-                    "required": ["text"],
-                },
-            },
-            handler=_post_chat,
-        )
-        ctx.register_tool(
             name="hyper_call_tool",
             toolset="hyper",
             schema={
                 "name": "hyper_call_tool",
-                "description": "Invoke any canonical Hyper MCP tool by name (chat, canvas, docs, meeting context).",
+                "description": "Invoke any canonical Hyper MCP tool by name (documents, meetings, transcripts, files, links, calendars, workspaces).",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -361,6 +410,6 @@ def register(ctx: Any) -> HyperPlatformAdapter:
                 str(call_id), str(tool_name), failed=bool(failed)
             ),
         )
-        ctx.register_hook("on_shutdown", lambda **_kw: adapter.disconnect())
+        ctx.register_hook("on_shutdown", lambda **_kw: adapter.shutdown())
 
     return adapter

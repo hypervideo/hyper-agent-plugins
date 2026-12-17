@@ -8,7 +8,7 @@
  */
 export declare const DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video";
 export declare const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
-export declare const AGENT_OAUTH_SCOPES = "workspaces:read meetings:read meetings:write";
+export declare const AGENT_OAUTH_SCOPES = "calendars:read content:read content:write meetings:read meetings:write workspace-members:read workspaces:read";
 export interface StoredHyperAuth {
     readonly apiUrl: string;
     readonly authUrl: string;

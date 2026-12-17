@@ -46,19 +46,51 @@ function parseBridgeEvent(raw) {
   }
 }
 // ../agent-bridge/src/auth.ts
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { randomBytes } from "node:crypto";
+import {
+  chmodSync,
+  closeSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  renameSync,
+  unlinkSync,
+  writeSync
+} from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 var DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video";
 var DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
-var AGENT_OAUTH_SCOPES = "workspaces:read meetings:read meetings:write";
+var AGENT_OAUTH_SCOPES = "calendars:read content:read content:write meetings:read meetings:write workspace-members:read workspaces:read";
 function defaultAuthFilePath() {
   return process.env.HYPER_AUTH_FILE?.trim() || join(homedir(), ".hyper", "auth.json");
 }
+function nonEmpty(value) {
+  const trimmed = value?.trim();
+  return trimmed ? trimmed : undefined;
+}
+function isLoopbackHost(hostname) {
+  const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return bare === "localhost" || bare === "127.0.0.1" || bare === "::1";
+}
 function normalizeOrigin(raw) {
   const trimmed = raw.trim().replace(/\/+$/, "");
-  const parsed = new URL(trimmed);
-  return parsed.origin;
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid Hyper URL: ${JSON.stringify(raw)}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error(`Hyper URL must not embed credentials: ${parsed.origin}`);
+  }
+  if (parsed.protocol === "https:") {
+    return parsed.origin;
+  }
+  if (parsed.protocol === "http:" && isLoopbackHost(parsed.hostname)) {
+    return parsed.origin;
+  }
+  throw new Error(`Refusing insecure non-HTTPS Hyper URL "${parsed.origin}". Use https:// (plain http:// is only allowed for loopback hosts).`);
 }
 function loadStoredAuth(authPath = defaultAuthFilePath()) {
   try {
@@ -73,24 +105,53 @@ function loadStoredAuth(authPath = defaultAuthFilePath()) {
   }
 }
 function saveStoredAuth(auth, authPath = defaultAuthFilePath()) {
-  mkdirSync(dirname(authPath), { recursive: true, mode: 448 });
-  writeFileSync(authPath, `${JSON.stringify(auth, null, 2)}
-`, {
-    encoding: "utf8",
-    mode: 384
-  });
+  const absPath = resolve(authPath);
+  const dir = dirname(absPath);
+  mkdirSync(dir, { recursive: true, mode: 448 });
+  try {
+    chmodSync(dir, 448);
+  } catch {}
+  const tmpPath = join(dir, `.auth.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+  const payload = `${JSON.stringify(auth, null, 2)}
+`;
+  let fd = null;
+  try {
+    fd = openSync(tmpPath, "wx", 384);
+    writeSync(fd, payload, 0, "utf8");
+    closeSync(fd);
+    fd = null;
+    chmodSync(tmpPath, 384);
+    renameSync(tmpPath, absPath);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+    try {
+      unlinkSync(tmpPath);
+    } catch {}
+    throw err;
+  }
 }
 function resolveHyperAccessToken(options) {
+  const explicitApiUrl = nonEmpty(options?.apiUrl) ?? nonEmpty(process.env.HYPER_API_URL);
+  const validatedExplicitOrigin = explicitApiUrl ? normalizeOrigin(explicitApiUrl) : undefined;
   const stored = loadStoredAuth(options?.authPath);
-  const envToken = process.env.HYPER_ACCESS_TOKEN?.trim();
-  const accessToken = envToken || stored?.accessToken;
-  if (!accessToken)
-    return null;
-  if (!envToken && stored && stored.expiresAtMs <= Date.now()) {
+  const envToken = nonEmpty(process.env.HYPER_ACCESS_TOKEN);
+  if (envToken) {
+    const apiUrl = validatedExplicitOrigin ?? (stored && nonEmpty(stored.apiUrl) ? normalizeOrigin(stored.apiUrl) : DEFAULT_HYPER_API_URL);
+    return { apiUrl, accessToken: envToken };
+  }
+  if (!stored || !nonEmpty(stored.accessToken) || stored.expiresAtMs <= Date.now()) {
     return null;
   }
-  const apiUrl = normalizeOrigin(options?.apiUrl ?? process.env.HYPER_API_URL ?? stored?.apiUrl ?? DEFAULT_HYPER_API_URL);
-  return { apiUrl, accessToken };
+  const storedOrigin = normalizeOrigin(stored.apiUrl);
+  const targetOrigin = validatedExplicitOrigin ?? storedOrigin;
+  if (targetOrigin !== storedOrigin) {
+    throw new Error(`Refusing to send stored Hyper credentials for ${storedOrigin} to different origin ${targetOrigin}. Run \`hyper_call_login({ api_url: "${targetOrigin}" })\` (or \`hyper-headless-cli login --api-url ${targetOrigin}\`) to authenticate for ${targetOrigin}.`);
+  }
+  return { apiUrl: targetOrigin, accessToken: stored.accessToken };
 }
 async function discoverAuthOrigin(apiUrl) {
   const origin = normalizeOrigin(apiUrl);
@@ -136,8 +197,9 @@ async function registerClient(authUrl) {
   return json.client_id;
 }
 async function startDeviceLogin(options) {
-  const apiUrl = normalizeOrigin(options?.apiUrl ?? process.env.HYPER_API_URL ?? DEFAULT_HYPER_API_URL);
-  const authUrl = options?.authUrl ? normalizeOrigin(options.authUrl) : process.env.HYPER_AUTH_URL ? normalizeOrigin(process.env.HYPER_AUTH_URL) : await discoverAuthOrigin(apiUrl);
+  const apiUrl = normalizeOrigin(nonEmpty(options?.apiUrl) ?? nonEmpty(process.env.HYPER_API_URL) ?? DEFAULT_HYPER_API_URL);
+  const rawAuthUrl = nonEmpty(options?.authUrl) ?? nonEmpty(process.env.HYPER_AUTH_URL);
+  const authUrl = rawAuthUrl ? normalizeOrigin(rawAuthUrl) : await discoverAuthOrigin(apiUrl);
   const existing = loadStoredAuth(options?.authPath);
   const clientId = existing && existing.authUrl === authUrl && existing.clientId ? existing.clientId : await registerClient(authUrl);
   const form = new URLSearchParams({
@@ -179,6 +241,7 @@ function sleep(ms, signal) {
       signal?.removeEventListener("abort", onAbort);
       resolve();
     }, ms);
+    timer.unref?.();
     const onAbort = () => {
       clearTimeout(timer);
       reject(new Error("Cancelled"));
@@ -190,7 +253,13 @@ async function pollDeviceLogin(start, options) {
   let intervalMs = Math.max(1000, start.intervalSeconds * 1000);
   const deadline = Date.now() + start.expiresInSeconds * 1000;
   while (Date.now() < deadline) {
+    if (options?.signal?.aborted) {
+      throw new Error("Cancelled");
+    }
     await sleep(intervalMs, options?.signal);
+    if (options?.signal?.aborted) {
+      throw new Error("Cancelled");
+    }
     const form = new URLSearchParams({
       grant_type: DEVICE_GRANT_TYPE,
       client_id: start.clientId,
@@ -202,10 +271,14 @@ async function pollDeviceLogin(start, options) {
         "content-type": "application/x-www-form-urlencoded",
         accept: "application/json"
       },
-      body: form.toString()
+      body: form.toString(),
+      signal: options?.signal
     });
     const json = await res.json().catch(() => ({}));
     if (res.ok && typeof json.access_token === "string") {
+      if (options?.signal?.aborted) {
+        throw new Error("Cancelled");
+      }
       const expiresIn = typeof json.expires_in === "number" && json.expires_in > 0 ? json.expires_in : 3600;
       const stored = {
         apiUrl: start.apiUrl,
@@ -235,6 +308,8 @@ async function pollDeviceLogin(start, options) {
   }
   throw new Error("Device sign-in timed out before approval.");
 }
+// ../agent-bridge/src/codex-queue.ts
+var MAX_ROLLOUT_FIRST_LINE_BYTES = 1024 * 1024;
 // ../agent-bridge/src/headless-cli.ts
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
@@ -290,11 +365,29 @@ function buildHeadlessCliJoinArgs(options) {
 
 class HyperHeadlessProcess extends EventEmitter {
   child;
+  onProcessExit;
   closed = false;
+  leaving = false;
+  leavePromise = null;
+  closeResolvers = [];
   stderrTail = [];
   constructor(child, onStderr) {
     super();
     this.child = child;
+    this.onProcessExit = () => {
+      if (!this.closed && this.child.exitCode === null) {
+        try {
+          this.child.kill("SIGKILL");
+        } catch {}
+      }
+    };
+    process.once("exit", this.onProcessExit);
+    child.stdin?.on("error", (err) => {
+      if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
+        return;
+      }
+      onStderr?.(`stdin error: ${err.message}`);
+    });
     const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
     rl.on("line", (line) => {
       const event = parseBridgeEvent(line);
@@ -304,8 +397,9 @@ class HyperHeadlessProcess extends EventEmitter {
       this.emit("event", event);
       this.emit(event.type === "error" ? "bridgeError" : event.type, event);
     });
+    let errRl = null;
     if (child.stderr) {
-      const errRl = createInterface({ input: child.stderr, crlfDelay: Infinity });
+      errRl = createInterface({ input: child.stderr, crlfDelay: Infinity });
       errRl.on("line", (line) => {
         if (!line.trim())
           return;
@@ -316,17 +410,30 @@ class HyperHeadlessProcess extends EventEmitter {
         onStderr?.(line);
       });
     }
+    const finalize = () => {
+      process.off("exit", this.onProcessExit);
+      rl.close();
+      errRl?.close();
+      const resolvers = this.closeResolvers;
+      this.closeResolvers = [];
+      for (const resolve of resolvers) {
+        resolve();
+      }
+    };
     child.on("error", (err) => {
+      this.closed = true;
+      finalize();
       if (err.code === "ENOENT") {
         this.emit("error", new Error(`Failed to spawn \`hyper-headless-cli\` (${err.path ?? "ENOENT"}). Install it into ~/.hyper/bin/hyper-headless-cli or set HYPER_HEADLESS_CLI_BIN.`));
       } else {
         this.emit("error", err);
       }
     });
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       if (this.closed)
         return;
       this.closed = true;
+      finalize();
       const reason = signal ? `signal:${signal}` : code === 0 || code === null ? "exited" : this.stderrTail.at(-1) ?? `exit_code:${code}`;
       this.emit("close", code ?? 0, reason);
     });
@@ -351,7 +458,7 @@ class HyperHeadlessProcess extends EventEmitter {
     return new HyperHeadlessProcess(child, options.onStderr);
   }
   get isOpen() {
-    return !this.closed && !this.child.killed && this.child.exitCode === null;
+    return !this.closed && !this.leaving && !this.child.killed && this.child.exitCode === null;
   }
   get lastStderr() {
     return this.stderrTail.join(`
@@ -361,8 +468,10 @@ class HyperHeadlessProcess extends EventEmitter {
     if (!this.isOpen || !this.child.stdin || this.child.stdin.destroyed) {
       return;
     }
-    this.child.stdin.write(`${JSON.stringify(command)}
+    try {
+      this.child.stdin.write(`${JSON.stringify(command)}
 `);
+    } catch {}
   }
   sendProgress(taskId, step) {
     this.send({ type: "task_progress", task_id: taskId, step });
@@ -382,21 +491,62 @@ class HyperHeadlessProcess extends EventEmitter {
     this.send({ type: "say", text });
   }
   leave() {
-    if (this.closed)
-      return;
+    if (this.closed) {
+      return Promise.resolve();
+    }
+    if (this.leavePromise) {
+      return this.leavePromise;
+    }
     try {
       this.send({ type: "leave" });
+    } catch {}
+    this.leaving = true;
+    try {
       this.child.stdin?.end();
     } catch {}
-    const timer = setTimeout(() => {
-      if (!this.closed && this.child.exitCode === null) {
-        this.child.kill("SIGTERM");
+    this.leavePromise = new Promise((resolve) => {
+      if (this.closed) {
+        resolve();
+        return;
       }
-    }, 2500);
-    timer.unref?.();
+      let sigkillTimer = null;
+      const sigtermTimer = setTimeout(() => {
+        if (!this.closed && this.child.exitCode === null) {
+          try {
+            this.child.kill("SIGTERM");
+          } catch {}
+          sigkillTimer = setTimeout(() => {
+            if (!this.closed && this.child.exitCode === null) {
+              try {
+                this.child.kill("SIGKILL");
+              } catch {}
+            }
+          }, 2500);
+          sigkillTimer.unref?.();
+        }
+      }, 2500);
+      sigtermTimer.unref?.();
+      this.closeResolvers.push(() => {
+        clearTimeout(sigtermTimer);
+        if (sigkillTimer) {
+          clearTimeout(sigkillTimer);
+        }
+        resolve();
+      });
+    });
+    return this.leavePromise;
   }
 }
 // ../agent-bridge/src/hyper-mcp-client.ts
+var REQUESTED_MCP_PROTOCOL_VERSION = "2025-06-18";
+
+class McpHttpError extends Error {
+  status;
+  constructor(status, message) {
+    super(message);
+    this.status = status;
+  }
+}
 function parseSseJsonMessages(raw) {
   const results = [];
   for (const block of raw.split(/\r?\n\r?\n/)) {
@@ -412,7 +562,13 @@ function parseSseJsonMessages(raw) {
       continue;
     try {
       const parsed = JSON.parse(joined);
-      if (parsed && typeof parsed === "object") {
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === "object") {
+            results.push(item);
+          }
+        }
+      } else if (parsed && typeof parsed === "object") {
         results.push(parsed);
       }
     } catch {}
@@ -427,10 +583,13 @@ class HyperLiteMcpClient {
   clientVersion;
   fetchImpl;
   sessionId = null;
+  protocolVersion = null;
   nextId = 1;
   initialized = false;
+  initPromise = null;
   cachedTools = null;
   constructor(options) {
+    normalizeOrigin(options.url);
     this.url = options.url;
     this.accessToken = options.accessToken;
     this.clientName = options.clientName ?? "hyper-agent-plugin";
@@ -440,6 +599,12 @@ class HyperLiteMcpClient {
   get mcpUrl() {
     return this.url;
   }
+  resetSessionState() {
+    this.initialized = false;
+    this.sessionId = null;
+    this.protocolVersion = null;
+    this.cachedTools = null;
+  }
   async postRpc(body, expectResponse) {
     const headers = {
       authorization: `Bearer ${this.accessToken}`,
@@ -448,6 +613,9 @@ class HyperLiteMcpClient {
     };
     if (this.sessionId) {
       headers["mcp-session-id"] = this.sessionId;
+    }
+    if (this.protocolVersion) {
+      headers["mcp-protocol-version"] = this.protocolVersion;
     }
     const res = await this.fetchImpl(this.url, {
       method: "POST",
@@ -460,7 +628,7 @@ class HyperLiteMcpClient {
     }
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(`Hyper MCP HTTP ${res.status}: ${text || res.statusText}`);
+      throw new McpHttpError(res.status, `Hyper MCP HTTP ${res.status}: ${text || res.statusText}`);
     }
     if (!expectResponse || res.status === 202 || res.status === 204) {
       return null;
@@ -477,7 +645,8 @@ class HyperLiteMcpClient {
     } else {
       const parsed = JSON.parse(raw);
       if (Array.isArray(parsed)) {
-        message = parsed.find((m) => m.id === body.id);
+        const items = parsed.filter((m) => Boolean(m && typeof m === "object"));
+        message = items.find((m) => m.id === body.id) ?? items.find((m) => ("result" in m) || ("error" in m));
       } else if (parsed && typeof parsed === "object") {
         message = parsed;
       }
@@ -494,66 +663,102 @@ class HyperLiteMcpClient {
   async initialize() {
     if (this.initialized)
       return;
-    await this.postRpc({
-      jsonrpc: "2.0",
-      id: this.nextId++,
-      method: "initialize",
-      params: {
-        protocolVersion: "2024-11-05",
-        capabilities: {},
-        clientInfo: {
-          name: this.clientName,
-          version: this.clientVersion
+    if (this.initPromise) {
+      return await this.initPromise;
+    }
+    const run = (async () => {
+      const initMsg = await this.postRpc({
+        jsonrpc: "2.0",
+        id: this.nextId++,
+        method: "initialize",
+        params: {
+          protocolVersion: REQUESTED_MCP_PROTOCOL_VERSION,
+          capabilities: {},
+          clientInfo: {
+            name: this.clientName,
+            version: this.clientVersion
+          }
         }
+      }, true);
+      const initResult = initMsg?.result;
+      this.protocolVersion = typeof initResult?.protocolVersion === "string" && initResult.protocolVersion.trim() ? initResult.protocolVersion.trim() : REQUESTED_MCP_PROTOCOL_VERSION;
+      await this.postRpc({
+        jsonrpc: "2.0",
+        method: "notifications/initialized",
+        params: {}
+      }, false);
+      this.initialized = true;
+    })();
+    this.initPromise = run;
+    try {
+      await run;
+    } catch (err) {
+      this.resetSessionState();
+      throw err;
+    } finally {
+      if (this.initPromise === run) {
+        this.initPromise = null;
       }
-    }, true);
-    await this.postRpc({
-      jsonrpc: "2.0",
-      method: "notifications/initialized",
-      params: {}
-    }, false);
-    this.initialized = true;
+    }
+  }
+  async withSessionRetry(operation) {
+    if (!this.initialized) {
+      await this.initialize();
+    }
+    const activeSessionId = this.sessionId;
+    try {
+      return await operation();
+    } catch (err) {
+      if (err instanceof McpHttpError && err.status === 404) {
+        if (this.sessionId === activeSessionId) {
+          this.resetSessionState();
+        }
+        await this.initialize();
+        return await operation();
+      }
+      throw err;
+    }
   }
   async listTools(options) {
-    if (!this.initialized) {
-      await this.initialize();
-    }
-    if (!options?.refresh && this.cachedTools !== null) {
+    if (!options?.refresh && this.initialized && this.cachedTools !== null) {
       return this.cachedTools;
     }
-    const msg = await this.postRpc({
-      jsonrpc: "2.0",
-      id: this.nextId++,
-      method: "tools/list",
-      params: {}
-    }, true);
-    const result = msg?.result;
-    this.cachedTools = Array.isArray(result?.tools) ? result.tools : [];
-    return this.cachedTools;
+    return await this.withSessionRetry(async () => {
+      if (!options?.refresh && this.cachedTools !== null) {
+        return this.cachedTools;
+      }
+      const msg = await this.postRpc({
+        jsonrpc: "2.0",
+        id: this.nextId++,
+        method: "tools/list",
+        params: {}
+      }, true);
+      const result = msg?.result;
+      this.cachedTools = Array.isArray(result?.tools) ? result.tools : [];
+      return this.cachedTools;
+    });
   }
   async callTool(name, args = {}) {
-    if (!this.initialized) {
-      await this.initialize();
-    }
-    const msg = await this.postRpc({
-      jsonrpc: "2.0",
-      id: this.nextId++,
-      method: "tools/call",
-      params: {
-        name,
-        arguments: args
+    return await this.withSessionRetry(async () => {
+      const msg = await this.postRpc({
+        jsonrpc: "2.0",
+        id: this.nextId++,
+        method: "tools/call",
+        params: {
+          name,
+          arguments: args
+        }
+      }, true);
+      const result = msg?.result;
+      if (!result || !Array.isArray(result.content)) {
+        return { content: [{ type: "text", text: JSON.stringify(result ?? {}) }] };
       }
-    }, true);
-    const result = msg?.result;
-    if (!result || !Array.isArray(result.content)) {
-      return { content: [{ type: "text", text: JSON.stringify(result ?? {}) }] };
-    }
-    return result;
+      return result;
+    });
   }
   close() {
-    this.initialized = false;
-    this.cachedTools = null;
-    this.sessionId = null;
+    this.initPromise = null;
+    this.resetSessionState();
   }
 }
 // ../agent-bridge/src/session.ts
@@ -571,12 +776,14 @@ class HyperCallSession extends EventEmitter2 {
   _listenMode = "manual";
   _wakeWordAvailable = false;
   _tasks = [];
+  receivedStateEvent = false;
   constructor(proc, mcp, options) {
     super();
     this.proc = proc;
     this.mcp = mcp;
     this.options = options;
     proc.on("state", (ev) => {
+      this.receivedStateEvent = true;
       this._tileState = ev.state;
       this._listening = ev.listening;
       this._listenMode = ev.listen_mode;
@@ -614,12 +821,48 @@ class HyperCallSession extends EventEmitter2 {
     });
   }
   static async connect(options) {
+    const rawApiUrl = options.apiUrl?.trim() || undefined;
+    const validatedApiUrl = rawApiUrl ? normalizeOrigin(rawApiUrl) : undefined;
+    const rawMcpUrl = options.mcpUrl?.trim() || undefined;
+    const validatedMcpOrigin = rawMcpUrl ? normalizeOrigin(rawMcpUrl) : undefined;
+    const explicitToken = options.accessToken?.trim() || undefined;
+    let mcpClient = null;
+    if (options.mcpClient !== undefined) {
+      mcpClient = options.mcpClient;
+    } else if (explicitToken) {
+      const envApiUrl = process.env.HYPER_API_URL?.trim() || undefined;
+      const targetOrigin = validatedApiUrl ?? (envApiUrl ? normalizeOrigin(envApiUrl) : DEFAULT_HYPER_API_URL);
+      const mcpUrl = rawMcpUrl ?? `${targetOrigin}/mcp`;
+      mcpClient = new HyperLiteMcpClient({
+        url: mcpUrl,
+        accessToken: explicitToken,
+        clientName: options.identity.name,
+        clientVersion: options.identity.version
+      });
+    } else {
+      const creds = resolveHyperAccessToken({
+        apiUrl: validatedApiUrl,
+        authPath: options.authPath
+      });
+      const mcpUrl = rawMcpUrl ?? (creds ? `${creds.apiUrl}/mcp` : null);
+      if (creds && mcpUrl) {
+        if (validatedMcpOrigin && validatedMcpOrigin !== creds.apiUrl) {
+          throw new Error(`Refusing to send stored Hyper credentials for ${creds.apiUrl} to different MCP origin ${validatedMcpOrigin}.`);
+        }
+        mcpClient = new HyperLiteMcpClient({
+          url: mcpUrl,
+          accessToken: creds.accessToken,
+          clientName: options.identity.name,
+          clientVersion: options.identity.version
+        });
+      }
+    }
     const cliOpts = {
       cliBin: options.cliBin,
       command: options.cliCommand,
       displayName: options.identity.title || options.identity.name,
       wakeNames: options.identity.wakeNames,
-      apiUrl: options.apiUrl,
+      apiUrl: validatedApiUrl,
       sessionId: options.sessionId,
       meetingCode: options.meetingCode,
       configPath: options.configPath,
@@ -629,25 +872,6 @@ class HyperCallSession extends EventEmitter2 {
       onStderr: options.log
     };
     const proc = HyperHeadlessProcess.spawn(cliOpts);
-    let mcpClient = null;
-    if (options.mcpClient !== undefined) {
-      mcpClient = options.mcpClient;
-    } else {
-      const creds = resolveHyperAccessToken({
-        apiUrl: options.apiUrl,
-        authPath: options.authPath
-      });
-      const token = options.accessToken ?? creds?.accessToken;
-      const mcpUrl = options.mcpUrl ?? (creds ? `${creds.apiUrl}/mcp` : null);
-      if (token && mcpUrl) {
-        mcpClient = new HyperLiteMcpClient({
-          url: mcpUrl,
-          accessToken: token,
-          clientName: options.identity.name,
-          clientVersion: options.identity.version
-        });
-      }
-    }
     const session = new HyperCallSession(proc, mcpClient, options);
     const readyEvent = await new Promise((resolve, reject) => {
       const timeoutMs = options.readyTimeoutMs ?? 30000;
@@ -687,6 +911,10 @@ class HyperCallSession extends EventEmitter2 {
         session.log(`Canonical Hyper MCP init skipped: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
+    if (session._phase === "closed") {
+      mcpClient?.close();
+      throw new Error(`hyper-headless-cli exited before session became ready (${proc.lastStderr || "closed"})`);
+    }
     const info = {
       sessionId: readyEvent.session_id,
       meetingCode: readyEvent.meeting_code,
@@ -699,10 +927,19 @@ class HyperCallSession extends EventEmitter2 {
       tools
     };
     session._readyInfo = info;
-    session._wakeWordAvailable = readyEvent.wake_word_available;
-    session._listenMode = readyEvent.wake_word_available ? "wakeWord" : "manual";
-    session._phase = "ready";
-    await options.onReady?.(info);
+    if (!session.receivedStateEvent) {
+      session._wakeWordAvailable = readyEvent.wake_word_available;
+      session._listenMode = readyEvent.wake_word_available ? "wakeWord" : "manual";
+    }
+    if (session._phase === "connecting") {
+      session._phase = "ready";
+    }
+    try {
+      await options.onReady?.(info);
+    } catch (err) {
+      await session.disconnect();
+      throw err;
+    }
     return session;
   }
   get phase() {
@@ -752,7 +989,7 @@ class HyperCallSession extends EventEmitter2 {
     }
     this.activeTurns.clear();
     this.mcp?.close();
-    this.proc.leave();
+    return this.proc.leave();
   }
   log(line) {
     this.options.log?.(line);
@@ -800,11 +1037,20 @@ ${ev.recent_transcript}` : `${ev.speaker} asked: ${ev.request}`;
       if (typeof raw === "string") {
         if (raw.trim()) {
           this.proc.sendReply(ev.task_id, raw.trim());
+        } else {
+          this.proc.sendFailed(ev.task_id, "Agent returned an empty response.");
         }
       } else if (raw && typeof raw === "object") {
-        if (raw.stopReason !== "cancelled" && raw.answer?.trim()) {
-          this.proc.sendReply(ev.task_id, raw.answer.trim(), raw.tileSummary);
+        if (raw.stopReason === "cancelled") {
+          return;
         }
+        if (raw.answer?.trim()) {
+          this.proc.sendReply(ev.task_id, raw.answer.trim(), raw.tileSummary);
+        } else {
+          this.proc.sendFailed(ev.task_id, "Agent returned an empty response.");
+        }
+      } else {
+        this.proc.sendFailed(ev.task_id, "Agent returned an empty response.");
       }
     } catch (err) {
       if (!controller.signal.aborted) {
@@ -998,8 +1244,8 @@ var RESERVED_TOOL_NAMES = new Set([
   WAIT_FOR_REQUEST_TOOL.name
 ]);
 // src/index.ts
-function extractAssistantText(message) {
-  if (!message || message.role !== "assistant")
+function extractMessageText(message) {
+  if (!message)
     return "";
   if (typeof message.content === "string")
     return message.content.trim();
@@ -1014,12 +1260,34 @@ function extractAssistantText(message) {
   return chunks.join(`
 `).trim();
 }
+function extractAssistantText(message) {
+  if (!message || message.role !== "assistant")
+    return "";
+  return extractMessageText(message);
+}
 function createHyperPiExtension(extOptions = {}) {
   return function hyperPiExtension(pi) {
     let session = null;
     let latestCtx = null;
+    let loginAbortController = null;
+    let shutdown = false;
+    let agentBusy = false;
+    let joinGeneration = 0;
+    let joinQueue = Promise.resolve();
     let activeTurn = null;
     let meetingToolNames = [];
+    const cancelPendingLogin = () => {
+      if (loginAbortController) {
+        loginAbortController.abort();
+        loginAbortController = null;
+      }
+    };
+    const clearActiveTurn = () => {
+      if (activeTurn) {
+        clearTimeout(activeTurn.timer);
+        activeTurn = null;
+      }
+    };
     const updateUi = (phase, detail) => {
       const ui = latestCtx?.ui;
       if (!ui)
@@ -1041,11 +1309,23 @@ function createHyperPiExtension(extOptions = {}) {
     };
     const loginHyper = async (apiUrl, ctx) => {
       latestCtx = ctx;
+      cancelPendingLogin();
       const start = await startDeviceLogin({ apiUrl });
+      const controller = new AbortController;
+      loginAbortController = controller;
       ctx.ui?.notify?.(`Sign in to Hyper: ${start.verificationUriComplete} (code ${start.userCode})`, "info");
-      pollDeviceLogin(start).then((stored) => {
+      pollDeviceLogin(start, { signal: controller.signal }).then((stored) => {
+        if (loginAbortController === controller) {
+          loginAbortController = null;
+        }
         latestCtx?.ui?.notify?.(`Signed in to ${stored.apiUrl}! Run /hyper join with no arguments.`, "info");
       }).catch((err) => {
+        if (loginAbortController === controller) {
+          loginAbortController = null;
+        }
+        if (controller.signal.aborted) {
+          return;
+        }
         latestCtx?.ui?.notify?.(`Hyper login failed: ${err instanceof Error ? err.message : String(err)}`, "error");
       });
       return JSON.stringify({
@@ -1055,11 +1335,19 @@ function createHyperPiExtension(extOptions = {}) {
         message: `Open ${start.verificationUriComplete} in your browser and approve code ${start.userCode}. Once approved, run /hyper join with no arguments.`
       });
     };
-    const joinCall = async (meetingArg, ctx) => {
+    const joinCallSerialized = async (gen, meetingArg, ctx) => {
       latestCtx = ctx;
+      if (shutdown || gen !== joinGeneration) {
+        throw new Error("Hyper call join was cancelled or superseded.");
+      }
       if (session) {
-        session.disconnect();
+        const prev = session;
         session = null;
+        await prev.disconnect();
+        clearActiveTurn();
+      }
+      if (shutdown || gen !== joinGeneration) {
+        throw new Error("Hyper call join was cancelled or superseded.");
       }
       updateUi("connecting");
       try {
@@ -1076,43 +1364,84 @@ function createHyperPiExtension(extOptions = {}) {
           cwd: ctx.cwd ?? process.cwd(),
           serializePrompts: true,
           onReady: (info) => {
+            if (shutdown || gen !== joinGeneration)
+              return;
             meetingToolNames = info.tools.map((t) => t.name);
             updateUi("ready");
             latestCtx?.ui?.notify?.(`Connected to ${info.meetingName || info.meetingCode} (${meetingToolNames.length} MCP tools ready)`, "info");
           },
-          onPrompt: (turn) => new Promise((resolve) => {
+          onPrompt: (turn) => new Promise((resolve, reject) => {
             if (turn.signal.aborted) {
               resolve({ stopReason: "cancelled" });
               return;
             }
             updateUi("working", `Request: ${turn.prompt.slice(0, 80)}`);
+            let settled = false;
             const finish = (answer) => {
-              updateUi("ready");
+              if (settled)
+                return;
+              settled = true;
+              if (activeTurn?.context === turn) {
+                clearActiveTurn();
+              }
+              updateUi(session && session.phase !== "closed" ? "ready" : "off");
               resolve(turn.signal.aborted ? { stopReason: "cancelled" } : { answer: answer || "Done.", stopReason: "end_turn" });
             };
+            const fail = (err) => {
+              if (settled)
+                return;
+              settled = true;
+              if (activeTurn?.context === turn) {
+                clearActiveTurn();
+              }
+              updateUi(session && session.phase !== "closed" ? "ready" : "off");
+              reject(err);
+            };
+            const timeoutMs = extOptions.turnTimeoutMs ?? 300000;
+            const timer = setTimeout(() => {
+              fail(new Error(`Timed out waiting for Pi response (${timeoutMs}ms)`));
+            }, timeoutMs);
+            timer.unref?.();
+            const marker = `[Hyper Call Task ${turn.taskId}]`;
+            const wasAlreadyBusy = agentBusy || latestCtx?.isIdle?.() === false;
             activeTurn = {
               context: turn,
+              marker,
               resolve: finish,
+              reject: fail,
+              timer,
+              awaitingOwnRun: wasAlreadyBusy,
               lastAssistantText: ""
             };
             turn.signal.addEventListener("abort", () => {
               if (activeTurn?.context === turn) {
-                activeTurn = null;
+                try {
+                  latestCtx?.abort?.();
+                } catch {}
                 finish("");
               }
             }, { once: true });
-            pi.sendUserMessage(`[Hyper Call Context]
+            try {
+              pi.sendUserMessage(`${marker}
+[Hyper Call Context]
 ${turn.systemInstructions}
 
 [Spoken Request]
 ${turn.prompt}`, { deliverAs: "steer" });
+            } catch (err) {
+              fail(err instanceof Error ? err : new Error(String(err)));
+            }
           })
         });
+        if (shutdown || gen !== joinGeneration) {
+          await nextSession.disconnect();
+          throw new Error("Hyper call join was cancelled or superseded while connecting.");
+        }
         session = nextSession;
         nextSession.on("close", (_code, reason) => {
           if (session === nextSession) {
             session = null;
-            activeTurn = null;
+            clearActiveTurn();
             meetingToolNames = [];
             updateUi("off");
             latestCtx?.ui?.notify?.(`Disconnected from Hyper call (${reason || "ended"})`, "info");
@@ -1129,40 +1458,75 @@ ${turn.prompt}`, { deliverAs: "steer" });
           meetingTools: meetingToolNames
         });
       } catch (err) {
-        updateUi("off");
+        if (!session) {
+          updateUi("off");
+        }
         throw err;
       }
+    };
+    const joinCall = (meetingArg, ctx) => {
+      const gen = ++joinGeneration;
+      const run = joinQueue.then(() => joinCallSerialized(gen, meetingArg, ctx), () => joinCallSerialized(gen, meetingArg, ctx));
+      joinQueue = run.then(() => {
+        return;
+      }, () => {
+        return;
+      });
+      return run;
     };
     const leaveCall = (ctx) => {
       if (ctx)
         latestCtx = ctx;
+      joinGeneration += 1;
       if (!session) {
         return JSON.stringify({ disconnected: false, message: "Not connected to a Hyper call." });
       }
-      session.disconnect();
+      const prev = session;
       session = null;
-      activeTurn = null;
       meetingToolNames = [];
+      prev.disconnect();
+      clearActiveTurn();
       updateUi("off");
       latestCtx?.ui?.notify?.("Left Hyper call", "info");
       return JSON.stringify({ disconnected: true });
     };
+    pi.on("agent_start", (_event, ctx) => {
+      latestCtx = ctx;
+      agentBusy = true;
+      if (activeTurn?.awaitingOwnRun) {
+        activeTurn.awaitingOwnRun = false;
+      }
+    });
     pi.on("tool_execution_start", (event, ctx) => {
       latestCtx = ctx;
-      if (!activeTurn || !event.toolName)
+      if (!activeTurn || activeTurn.awaitingOwnRun || !event.toolName)
         return;
       activeTurn.context.emitProgress(`Running ${event.toolName}`);
       updateUi("working", `Running ${event.toolName}…`);
     });
     pi.on("tool_execution_end", (event, ctx) => {
       latestCtx = ctx;
-      if (!activeTurn || !event.toolName)
+      if (!activeTurn || activeTurn.awaitingOwnRun || !event.toolName)
         return;
       activeTurn.context.emitProgress(event.isError ? `Failed ${event.toolName}` : `Finished ${event.toolName}`);
+    });
+    pi.on("message_start", (event, ctx) => {
+      latestCtx = ctx;
+      if (!activeTurn)
+        return;
+      if (event.message?.role === "user" && extractMessageText(event.message).includes(activeTurn.marker)) {
+        activeTurn.awaitingOwnRun = false;
+      }
     });
     pi.on("message_end", (event, ctx) => {
       latestCtx = ctx;
       if (!activeTurn)
+        return;
+      if (event.message?.role === "user" && extractMessageText(event.message).includes(activeTurn.marker)) {
+        activeTurn.awaitingOwnRun = false;
+        return;
+      }
+      if (activeTurn.awaitingOwnRun)
         return;
       const text = extractAssistantText(event.message);
       if (text) {
@@ -1171,8 +1535,17 @@ ${turn.prompt}`, { deliverAs: "steer" });
     });
     pi.on("agent_end", (event, ctx) => {
       latestCtx = ctx;
+      agentBusy = false;
       if (!activeTurn)
         return;
+      if (activeTurn.awaitingOwnRun) {
+        const steeredIntoCurrentRun = Array.isArray(event.messages) && event.messages.some((m) => m.role === "user" && extractMessageText(m).includes(activeTurn.marker));
+        if (!steeredIntoCurrentRun) {
+          activeTurn.awaitingOwnRun = false;
+          return;
+        }
+        activeTurn.awaitingOwnRun = false;
+      }
       let finalText = activeTurn.lastAssistantText;
       if (!finalText && Array.isArray(event.messages)) {
         for (let i = event.messages.length - 1;i >= 0; i--) {
@@ -1184,35 +1557,44 @@ ${turn.prompt}`, { deliverAs: "steer" });
         }
       }
       const turn = activeTurn;
-      activeTurn = null;
+      clearActiveTurn();
       turn.resolve(finalText);
     });
     pi.on("session_shutdown", () => {
+      shutdown = true;
+      joinGeneration += 1;
+      cancelPendingLogin();
       if (session) {
-        session.disconnect();
+        const prev = session;
         session = null;
+        prev.disconnect();
       }
+      clearActiveTurn();
     });
     pi.registerCommand("hyper", {
       description: "Connect Pi to a live Hyper video call (/hyper join [meeting-code] | login [api-url] | status | leave)",
       handler: async (args, ctx) => {
         latestCtx = ctx;
-        const trimmed = args.trim();
-        const [sub = "status", ...rest] = trimmed.split(/\s+/);
-        const tail = rest.join(" ").trim();
-        if (sub === "login") {
-          await loginHyper(tail || undefined, ctx);
-          return;
+        try {
+          const trimmed = args.trim();
+          const [sub = "status", ...rest] = trimmed.split(/\s+/);
+          const tail = rest.join(" ").trim();
+          if (sub === "login") {
+            await loginHyper(tail || undefined, ctx);
+            return;
+          }
+          if (sub === "join") {
+            await joinCall(tail, ctx);
+            return;
+          }
+          if (sub === "leave" || sub === "disconnect") {
+            leaveCall(ctx);
+            return;
+          }
+          ctx.ui?.notify?.(session && session.phase !== "closed" ? `Hyper Call: ${session.phase} (${meetingToolNames.length} MCP tools)` : "Hyper Call: not connected. Run `/hyper join`.", "info");
+        } catch (err) {
+          ctx.ui?.notify?.(`Hyper command failed: ${err instanceof Error ? err.message : String(err)}`, "error");
         }
-        if (sub === "join") {
-          await joinCall(tail, ctx);
-          return;
-        }
-        if (sub === "leave" || sub === "disconnect") {
-          leaveCall(ctx);
-          return;
-        }
-        ctx.ui?.notify?.(session && session.phase !== "closed" ? `Hyper Call: ${session.phase} (${meetingToolNames.length} MCP tools)` : "Hyper Call: not connected. Run `/hyper join`.", "info");
       }
     });
     pi.registerTool({
@@ -1253,26 +1635,9 @@ ${turn.prompt}`, { deliverAs: "steer" });
       })
     });
     pi.registerTool({
-      name: "hyper_post_chat",
-      label: "Hyper Post Chat",
-      description: "Post a message into the connected Hyper call's chat via canonical Hyper MCP.",
-      parameters: {
-        type: "object",
-        properties: { text: { type: "string" } },
-        required: ["text"]
-      },
-      execute: async (_id, params) => {
-        if (!session || session.phase === "closed") {
-          throw new Error("Not connected to a Hyper call.");
-        }
-        const res = await session.callMeetingTool("post_chat", { text: String(params.text ?? "") });
-        return { content: [{ type: "text", text: JSON.stringify(res) }] };
-      }
-    });
-    pi.registerTool({
       name: "hyper_call_tool",
       label: "Hyper Call Tool",
-      description: "Invoke any canonical Hyper MCP tool by name (chat, canvas, docs, meeting context).",
+      description: "Invoke any canonical Hyper MCP tool by name (documents, meetings, transcripts, files, links, calendars, workspaces).",
       parameters: {
         type: "object",
         properties: {

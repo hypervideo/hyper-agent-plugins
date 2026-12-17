@@ -2,7 +2,33 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 import { HyperLiteMcpClient } from "../../agent-bridge/src/hyper-mcp-client.js";
 import { MockHeadlessEnv } from "../../agent-bridge/tests/helpers/mock-headless-env.js";
-import { createHyperOpenCodePlugin, type OpenCodePluginInput } from "../src/index.js";
+import {
+  createHyperOpenCodePlugin,
+  type OpenCodePluginInput,
+  type OpenCodeZodSchema,
+  type OpenCodeZodType,
+} from "../src/index.js";
+
+function createFakeZodSchema(): OpenCodeZodSchema {
+  const makeNode = (kind: string, meta: Record<string, unknown> = {}): OpenCodeZodType => {
+    const node = {
+      _zodKind: kind,
+      ...meta,
+      optional() {
+        return makeNode("optional", { inner: node });
+      },
+      describe(description: string) {
+        return makeNode(kind, { ...meta, description });
+      },
+    };
+    return node;
+  };
+  return {
+    string: () => makeNode("string"),
+    unknown: () => makeNode("unknown"),
+    record: (key, value) => makeNode("record", { key, value }),
+  };
+}
 
 describe("@hypervideo/opencode-plugin", () => {
   let env: MockHeadlessEnv | null = null;
@@ -18,16 +44,16 @@ describe("@hypervideo/opencode-plugin", () => {
     }
   });
 
-  it("registers /hyper command, joins via hyper-headless-cli, drives client.session.prompt, streams tool progress, and calls canonical /mcp", async () => {
-    const chatLog: string[] = [];
+  it("registers /hyper command, uses Zod tool args, joins via hyper-headless-cli, drives client.session.prompt, forwards abort, and calls canonical /mcp", async () => {
+    const docQueries: string[] = [];
     env = new MockHeadlessEnv({
       mcpTools: [
         {
-          name: "post_chat",
-          description: "Post to meeting chat",
-          inputSchema: { type: "object", properties: { text: { type: "string" } } },
+          name: "hyper_list_documents",
+          description: "List workspace documents",
+          inputSchema: { type: "object", properties: { query: { type: "string" } } },
           handler: (args) => {
-            chatLog.push(String(args.text ?? ""));
+            docQueries.push(String(args.query ?? ""));
             return { content: [{ type: "text", text: "ok" }] };
           },
         },
@@ -37,6 +63,7 @@ describe("@hypervideo/opencode-plugin", () => {
     Object.assign(process.env, env.env);
 
     const prompted: Array<{ id: string; text: string; system?: string }> = [];
+    const abortedIds: string[] = [];
 
     const mockInput: OpenCodePluginInput = {
       directory: process.cwd(),
@@ -46,6 +73,9 @@ describe("@hypervideo/opencode-plugin", () => {
             const text = body.parts.map((p) => p.text).join("\n");
             prompted.push({ id: path.id, text, system: body.system });
             return { data: { parts: [{ type: "text", text: `OpenCode answered: ${text}` }] } };
+          },
+          abort: async ({ path }) => {
+            abortedIds.push(path.id);
           },
         },
       },
@@ -57,8 +87,16 @@ describe("@hypervideo/opencode-plugin", () => {
         url: env.mcpUrl,
         accessToken: "test-access-token",
       }),
+      schema: createFakeZodSchema(),
     });
     const hooks = await plugin(mockInput);
+
+    // Ensure non-existent hyper_post_chat was removed and args use Zod schema objects, not JSON Schema.
+    assert.equal(hooks.tool?.hyper_post_chat, undefined);
+    const callToolArgs = hooks.tool!.hyper_call_tool!.args as Record<string, { _zodKind?: string }>;
+    assert.equal(callToolArgs.name?._zodKind, "string");
+    assert.equal(callToolArgs.arguments?._zodKind, "optional");
+    assert.deepEqual(hooks.tool!.hyper_call_leave!.args, {});
 
     const cfg: Record<string, unknown> = {};
     await hooks.config?.(cfg);
@@ -73,11 +111,11 @@ describe("@hypervideo/opencode-plugin", () => {
 
     const conn = await env.waitForConnection();
 
-    await hooks.tool!.hyper_post_chat!.execute(
-      { text: "Hi from OpenCode" },
+    await hooks.tool!.hyper_call_tool!.execute(
+      { name: "hyper_list_documents", arguments: { query: "standup" } },
       { sessionID: "oc-sess-1" },
     );
-    assert.deepEqual(chatLog, ["Hi from OpenCode"]);
+    assert.deepEqual(docQueries, ["standup"]);
 
     conn.emit({
       type: "task_received",
@@ -97,5 +135,54 @@ describe("@hypervideo/opencode-plugin", () => {
 
     await hooks.tool!.hyper_call_leave!.execute({}, { sessionID: "oc-sess-1" });
     await conn.waitForCommand((c) => c.type === "leave");
+    assert.deepEqual(abortedIds, []);
+  });
+
+  it("forwards turn.signal abort to ctx.client.session.abort when call disconnects mid-prompt", async () => {
+    env = new MockHeadlessEnv();
+    await env.start();
+    Object.assign(process.env, env.env);
+
+    const abortedIds: string[] = [];
+    let releasePrompt: (() => void) | null = null;
+
+    const mockInput: OpenCodePluginInput = {
+      directory: process.cwd(),
+      client: {
+        session: {
+          prompt: async () =>
+            await new Promise((resolve) => {
+              releasePrompt = () => resolve({ data: { parts: [] } });
+            }),
+          abort: async ({ path }) => {
+            abortedIds.push(path.id);
+            releasePrompt?.();
+          },
+        },
+      },
+    };
+
+    const plugin = createHyperOpenCodePlugin({
+      cliCommand: env.cliCommand,
+      mcpClient: null,
+      schema: createFakeZodSchema(),
+    });
+    const hooks = await plugin(mockInput);
+
+    await hooks.tool!.hyper_call_join!.execute({}, { sessionID: "oc-abort-sess" });
+    const conn = await env.waitForConnection();
+
+    conn.emit({
+      type: "task_received",
+      task_id: "task-oc-abort",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Long task",
+      recent_transcript: "",
+    });
+    await new Promise((r) => setTimeout(r, 40));
+
+    await hooks.tool!.hyper_call_leave!.execute({}, { sessionID: "oc-abort-sess" });
+    assert.deepEqual(abortedIds, ["oc-abort-sess"]);
   });
 });

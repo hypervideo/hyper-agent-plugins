@@ -48,13 +48,18 @@ export declare class HyperMcpServer {
     private pendingTurns;
     private unconsumedTurnIds;
     private waiters;
+    private activeWaits;
     private rl;
+    private closed;
+    private joinGeneration;
+    private joinQueue;
     private pendingLogin;
     private activeJoinCwd;
     private pinnedCodexSession;
     constructor(options: HyperMcpServerOptions);
     start(): void;
-    close(): void;
+    private cancelPendingLogin;
+    close(): Promise<void>;
     joinCall(args?: {
         readonly meetingCode?: string;
         readonly sessionId?: string;
@@ -64,6 +69,7 @@ export declare class HyperMcpServer {
         readonly voiceProvider?: "openai-realtime" | "none";
         readonly cwd?: string;
     }): Promise<HyperCallSessionReadyInfo>;
+    private joinCallSerialized;
     private builtinTools;
     private handleIncomingTurn;
     private cleanupSession;

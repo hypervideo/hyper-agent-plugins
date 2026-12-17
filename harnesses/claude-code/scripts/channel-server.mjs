@@ -40,7 +40,23 @@ const child = spawn(cmd, args, {
   env: process.env,
 });
 
+const forwardSignal = (signal) => {
+  if (child.exitCode === null && !child.killed) {
+    try {
+      child.kill(signal);
+    } catch {
+      // Ignore ESRCH if child already exited.
+    }
+  }
+};
+const onSigInt = () => forwardSignal("SIGINT");
+const onSigTerm = () => forwardSignal("SIGTERM");
+process.on("SIGINT", onSigInt);
+process.on("SIGTERM", onSigTerm);
+
 child.on("exit", (code, signal) => {
+  process.off("SIGINT", onSigInt);
+  process.off("SIGTERM", onSigTerm);
   if (signal) {
     process.kill(process.pid, signal);
   } else {

@@ -74,6 +74,8 @@ export interface HyperPiExtensionOptions {
     readonly cliBin?: string;
     readonly cliCommand?: readonly string[];
     readonly mcpClient?: HyperLiteMcpClient | null;
+    /** Maximum time to wait for Pi to emit `agent_end` before failing the turn (default 300000ms). */
+    readonly turnTimeoutMs?: number;
 }
 export declare function createHyperPiExtension(extOptions?: HyperPiExtensionOptions): (pi: PiExtensionAPI) => void;
 declare const _default: (pi: PiExtensionAPI) => void;

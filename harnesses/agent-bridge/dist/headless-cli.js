@@ -60,11 +60,32 @@ export function buildHeadlessCliJoinArgs(options) {
 }
 export class HyperHeadlessProcess extends EventEmitter {
     child;
+    onProcessExit;
     closed = false;
+    leaving = false;
+    leavePromise = null;
+    closeResolvers = [];
     stderrTail = [];
     constructor(child, onStderr) {
         super();
         this.child = child;
+        this.onProcessExit = () => {
+            if (!this.closed && this.child.exitCode === null) {
+                try {
+                    this.child.kill("SIGKILL");
+                }
+                catch {
+                    // Ignore ESRCH if child already exited.
+                }
+            }
+        };
+        process.once("exit", this.onProcessExit);
+        child.stdin?.on("error", (err) => {
+            if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
+                return;
+            }
+            onStderr?.(`stdin error: ${err.message}`);
+        });
         const rl = createInterface({ input: child.stdout, crlfDelay: Infinity });
         rl.on("line", (line) => {
             const event = parseBridgeEvent(line);
@@ -74,8 +95,9 @@ export class HyperHeadlessProcess extends EventEmitter {
             this.emit("event", event);
             this.emit(event.type === "error" ? "bridgeError" : event.type, event);
         });
+        let errRl = null;
         if (child.stderr) {
-            const errRl = createInterface({ input: child.stderr, crlfDelay: Infinity });
+            errRl = createInterface({ input: child.stderr, crlfDelay: Infinity });
             errRl.on("line", (line) => {
                 if (!line.trim())
                     return;
@@ -86,7 +108,19 @@ export class HyperHeadlessProcess extends EventEmitter {
                 onStderr?.(line);
             });
         }
+        const finalize = () => {
+            process.off("exit", this.onProcessExit);
+            rl.close();
+            errRl?.close();
+            const resolvers = this.closeResolvers;
+            this.closeResolvers = [];
+            for (const resolve of resolvers) {
+                resolve();
+            }
+        };
         child.on("error", (err) => {
+            this.closed = true;
+            finalize();
             if (err.code === "ENOENT") {
                 this.emit("error", new Error(`Failed to spawn \`hyper-headless-cli\` (${err.path ?? "ENOENT"}). Install it into ~/.hyper/bin/hyper-headless-cli or set HYPER_HEADLESS_CLI_BIN.`));
             }
@@ -94,10 +128,11 @@ export class HyperHeadlessProcess extends EventEmitter {
                 this.emit("error", err);
             }
         });
-        child.on("exit", (code, signal) => {
+        child.on("close", (code, signal) => {
             if (this.closed)
                 return;
             this.closed = true;
+            finalize();
             const reason = signal
                 ? `signal:${signal}`
                 : code === 0 || code === null
@@ -127,7 +162,7 @@ export class HyperHeadlessProcess extends EventEmitter {
         return new HyperHeadlessProcess(child, options.onStderr);
     }
     get isOpen() {
-        return !this.closed && !this.child.killed && this.child.exitCode === null;
+        return !this.closed && !this.leaving && !this.child.killed && this.child.exitCode === null;
     }
     get lastStderr() {
         return this.stderrTail.join("\n");
@@ -136,7 +171,12 @@ export class HyperHeadlessProcess extends EventEmitter {
         if (!this.isOpen || !this.child.stdin || this.child.stdin.destroyed) {
             return;
         }
-        this.child.stdin.write(`${JSON.stringify(command)}\n`);
+        try {
+            this.child.stdin.write(`${JSON.stringify(command)}\n`);
+        }
+        catch {
+            // Ignore write-after-close races.
+        }
     }
     sendProgress(taskId, step) {
         this.send({ type: "task_progress", task_id: taskId, step });
@@ -156,20 +196,61 @@ export class HyperHeadlessProcess extends EventEmitter {
         this.send({ type: "say", text });
     }
     leave() {
-        if (this.closed)
-            return;
+        if (this.closed) {
+            return Promise.resolve();
+        }
+        if (this.leavePromise) {
+            return this.leavePromise;
+        }
         try {
             this.send({ type: "leave" });
-            this.child.stdin?.end();
         }
         catch {
             // Ignore write-after-close races.
         }
-        const timer = setTimeout(() => {
-            if (!this.closed && this.child.exitCode === null) {
-                this.child.kill("SIGTERM");
+        this.leaving = true;
+        try {
+            this.child.stdin?.end();
+        }
+        catch {
+            // Ignore close races.
+        }
+        this.leavePromise = new Promise((resolve) => {
+            if (this.closed) {
+                resolve();
+                return;
             }
-        }, 2_500);
-        timer.unref?.();
+            let sigkillTimer = null;
+            const sigtermTimer = setTimeout(() => {
+                if (!this.closed && this.child.exitCode === null) {
+                    try {
+                        this.child.kill("SIGTERM");
+                    }
+                    catch {
+                        // Ignore ESRCH.
+                    }
+                    sigkillTimer = setTimeout(() => {
+                        if (!this.closed && this.child.exitCode === null) {
+                            try {
+                                this.child.kill("SIGKILL");
+                            }
+                            catch {
+                                // Ignore ESRCH.
+                            }
+                        }
+                    }, 2_500);
+                    sigkillTimer.unref?.();
+                }
+            }, 2_500);
+            sigtermTimer.unref?.();
+            this.closeResolvers.push(() => {
+                clearTimeout(sigtermTimer);
+                if (sigkillTimer) {
+                    clearTimeout(sigkillTimer);
+                }
+                resolve();
+            });
+        });
+        return this.leavePromise;
     }
 }

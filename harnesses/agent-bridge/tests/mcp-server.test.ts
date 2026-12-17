@@ -74,10 +74,17 @@ function createHarness(mode: "claude-channel" | "standard", env: MockHeadlessEnv
   const rpc = (method: string, params: Record<string, unknown> = {}) => {
     const id = nextId++;
     stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
-    return waitFor((m) => m.id === id);
+    return { id, promise: waitFor((m) => m.id === id) };
   };
 
-  return { server, rpc, waitFor, messages };
+  const rpcResult = (method: string, params: Record<string, unknown> = {}) =>
+    rpc(method, params).promise;
+
+  const notify = (method: string, params: Record<string, unknown> = {}) => {
+    stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
+  };
+
+  return { server, rpc: rpcResult, rpcWithId: rpc, notify, waitFor, messages };
 }
 
 describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headless-cli)", () => {
@@ -95,15 +102,15 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headle
   });
 
   it("claude-channel mode advertises claude/channel, pushes incoming tasks, proxies canonical /mcp tools, and completes reply", async () => {
-    const posted: string[] = [];
+    const docQueries: string[] = [];
     env = new MockHeadlessEnv({
       mcpTools: [
         {
-          name: "post_chat",
-          description: "Post into call chat",
-          inputSchema: { type: "object", properties: { text: { type: "string" } } },
+          name: "hyper_list_documents",
+          description: "List workspace documents",
+          inputSchema: { type: "object", properties: { query: { type: "string" } } },
           handler: (args) => {
-            posted.push(String(args.text ?? ""));
+            docQueries.push(String(args.query ?? ""));
             return { content: [{ type: "text", text: "ok" }] };
           },
         },
@@ -130,14 +137,14 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headle
       meetingTools: string[];
     };
     assert.equal(parsedJoin.connected, true);
-    assert.deepEqual(parsedJoin.meetingTools, ["post_chat"]);
+    assert.deepEqual(parsedJoin.meetingTools, ["hyper_list_documents"]);
 
     const conn = await env.waitForConnection();
     const listed = await rpc("tools/list");
     const toolNames = (listed.result as { tools: Array<{ name: string }> }).tools.map(
       (t) => t.name,
     );
-    assert.ok(toolNames.includes("post_chat"));
+    assert.ok(toolNames.includes("hyper_list_documents"));
     assert.ok(toolNames.includes("hyper_call_reply"));
     assert.ok(toolNames.includes("hyper_call_say"));
     assert.ok(!toolNames.includes("hyper_call_wait_for_request"));
@@ -147,39 +154,42 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headle
       task_id: "task-1",
       speaker_id: "p_1",
       speaker: "Robin",
-      request: "Drop a note in chat",
+      request: "Find the standup notes",
       recent_transcript: "",
     });
 
     const channelNotif = await waitFor((m) => m.method === "notifications/claude/channel");
-    assert.ok(String(channelNotif.params?.content).includes("Drop a note in chat"));
+    assert.ok(String(channelNotif.params?.content).includes("Find the standup notes"));
     const turnId = (channelNotif.params?.meta as { turn_id?: string } | undefined)?.turn_id ?? "";
     assert.equal(turnId, "task-1");
 
-    await rpc("tools/call", { name: "post_chat", arguments: { text: "Hello from Claude plugin" } });
+    await rpc("tools/call", {
+      name: "hyper_list_documents",
+      arguments: { query: "standup" },
+    });
     await rpc("tools/call", {
       name: "hyper_call_report_tool",
-      arguments: { turn_id: turnId, step: "Posted note" },
+      arguments: { turn_id: turnId, step: "Checked standup notes" },
     });
     const prog = await conn.waitForCommand((c) => c.type === "task_progress");
-    assert.equal(prog.type === "task_progress" ? prog.step : "", "Posted note");
+    assert.equal(prog.type === "task_progress" ? prog.step : "", "Checked standup notes");
 
     await rpc("tools/call", {
       name: "hyper_call_reply",
       arguments: {
         turn_id: turnId,
-        answer: "Done, I posted a note in chat.",
-        tile_summary: "Note posted",
+        answer: "I found the standup notes.",
+        tile_summary: "Found notes",
       },
     });
     const reply = await conn.waitForCommand((c) => c.type === "task_reply");
-    assert.equal(reply.type === "task_reply" ? reply.spoken_summary : "", "Done, I posted a note in chat.");
-    assert.equal(reply.type === "task_reply" ? reply.tile_summary : "", "Note posted");
-    assert.deepEqual(posted, ["Hello from Claude plugin"]);
+    assert.equal(reply.type === "task_reply" ? reply.spoken_summary : "", "I found the standup notes.");
+    assert.equal(reply.type === "task_reply" ? reply.tile_summary : "", "Found notes");
+    assert.deepEqual(docQueries, ["standup"]);
 
     await rpc("tools/call", { name: "hyper_call_leave", arguments: {} });
     await conn.waitForCommand((c) => c.type === "leave");
-    server.close();
+    await server.close();
   });
 
   it("standard MCP mode delivers tasks via hyper_call_wait_for_request", async () => {
@@ -229,6 +239,63 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headle
 
     const reply = await conn.waitForCommand((c) => c.type === "task_reply");
     assert.equal(reply.type === "task_reply" ? reply.spoken_summary : "", "Working tree is clean.");
-    server.close();
+    await server.close();
+  });
+
+  it("handles notifications/cancelled cleanly without dropping the next incoming turn and reports signedIn via HYPER_ACCESS_TOKEN", async () => {
+    env = new MockHeadlessEnv();
+    await env.start();
+    Object.assign(process.env, env.env);
+
+    const { server, rpc, rpcWithId, notify } = createHarness("standard", env);
+    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {} });
+
+    const statusRes = await rpc("tools/call", { name: "hyper_call_status", arguments: {} });
+    const statusJson = JSON.parse(
+      (statusRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { signedIn: boolean };
+    assert.equal(statusJson.signedIn, true);
+
+    await rpc("tools/call", { name: "hyper_call_join", arguments: {} });
+    const conn = await env.waitForConnection();
+
+    // Start a long wait, then cancel it via notifications/cancelled.
+    const firstWait = rpcWithId("tools/call", {
+      name: "hyper_call_wait_for_request",
+      arguments: { timeout_ms: 30_000 },
+    });
+    await new Promise((r) => setTimeout(r, 25));
+    notify("notifications/cancelled", { requestId: firstWait.id, reason: "user_cancelled" });
+
+    const cancelledRes = await firstWait.promise;
+    const cancelledPayload = JSON.parse(
+      (cancelledRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { has_request: boolean; cancelled?: boolean };
+    assert.equal(cancelledPayload.has_request, false);
+    assert.equal(cancelledPayload.cancelled, true);
+
+    // Emit a new task AFTER cancellation — it must NOT be swallowed by the cancelled waiter!
+    conn.emit({
+      type: "task_received",
+      task_id: "task-after-cancel",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Summarize the diff",
+      recent_transcript: "",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    const nextWait = await rpc("tools/call", {
+      name: "hyper_call_wait_for_request",
+      arguments: { timeout_ms: 5_000 },
+    });
+    const nextPayload = JSON.parse(
+      (nextWait.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { has_request: boolean; turn_id: string; prompt: string };
+    assert.equal(nextPayload.has_request, true);
+    assert.equal(nextPayload.turn_id, "task-after-cancel");
+    assert.ok(nextPayload.prompt.includes("Summarize the diff"));
+
+    await server.close();
   });
 });

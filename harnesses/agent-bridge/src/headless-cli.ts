@@ -99,12 +99,34 @@ export function buildHeadlessCliJoinArgs(options: HeadlessCliJoinOptions): strin
 
 export class HyperHeadlessProcess extends EventEmitter {
   private readonly child: ChildProcess;
+  private readonly onProcessExit: () => void;
   private closed = false;
+  private leaving = false;
+  private leavePromise: Promise<void> | null = null;
+  private closeResolvers: Array<() => void> = [];
   private stderrTail: string[] = [];
 
   private constructor(child: ChildProcess, onStderr?: (line: string) => void) {
     super();
     this.child = child;
+
+    this.onProcessExit = () => {
+      if (!this.closed && this.child.exitCode === null) {
+        try {
+          this.child.kill("SIGKILL");
+        } catch {
+          // Ignore ESRCH if child already exited.
+        }
+      }
+    };
+    process.once("exit", this.onProcessExit);
+
+    child.stdin?.on("error", (err: NodeJS.ErrnoException) => {
+      if (err.code === "EPIPE" || err.code === "ERR_STREAM_DESTROYED") {
+        return;
+      }
+      onStderr?.(`stdin error: ${err.message}`);
+    });
 
     const rl = createInterface({ input: child.stdout!, crlfDelay: Infinity });
     rl.on("line", (line) => {
@@ -116,8 +138,9 @@ export class HyperHeadlessProcess extends EventEmitter {
       this.emit(event.type === "error" ? "bridgeError" : event.type, event);
     });
 
+    let errRl: ReturnType<typeof createInterface> | null = null;
     if (child.stderr) {
-      const errRl = createInterface({ input: child.stderr, crlfDelay: Infinity });
+      errRl = createInterface({ input: child.stderr, crlfDelay: Infinity });
       errRl.on("line", (line) => {
         if (!line.trim()) return;
         this.stderrTail.push(line);
@@ -128,7 +151,20 @@ export class HyperHeadlessProcess extends EventEmitter {
       });
     }
 
+    const finalize = () => {
+      process.off("exit", this.onProcessExit);
+      rl.close();
+      errRl?.close();
+      const resolvers = this.closeResolvers;
+      this.closeResolvers = [];
+      for (const resolve of resolvers) {
+        resolve();
+      }
+    };
+
     child.on("error", (err: NodeJS.ErrnoException) => {
+      this.closed = true;
+      finalize();
       if (err.code === "ENOENT") {
         this.emit(
           "error",
@@ -141,9 +177,10 @@ export class HyperHeadlessProcess extends EventEmitter {
       }
     });
 
-    child.on("exit", (code, signal) => {
+    child.on("close", (code, signal) => {
       if (this.closed) return;
       this.closed = true;
+      finalize();
       const reason =
         signal
           ? `signal:${signal}`
@@ -177,7 +214,7 @@ export class HyperHeadlessProcess extends EventEmitter {
   }
 
   get isOpen(): boolean {
-    return !this.closed && !this.child.killed && this.child.exitCode === null;
+    return !this.closed && !this.leaving && !this.child.killed && this.child.exitCode === null;
   }
 
   get lastStderr(): string {
@@ -188,7 +225,11 @@ export class HyperHeadlessProcess extends EventEmitter {
     if (!this.isOpen || !this.child.stdin || this.child.stdin.destroyed) {
       return;
     }
-    this.child.stdin.write(`${JSON.stringify(command)}\n`);
+    try {
+      this.child.stdin.write(`${JSON.stringify(command)}\n`);
+    } catch {
+      // Ignore write-after-close races.
+    }
   }
 
   sendProgress(taskId: string, step: string): void {
@@ -212,20 +253,63 @@ export class HyperHeadlessProcess extends EventEmitter {
     this.send({ type: "say", text });
   }
 
-  leave(): void {
-    if (this.closed) return;
+  leave(): Promise<void> {
+    if (this.closed) {
+      return Promise.resolve();
+    }
+    if (this.leavePromise) {
+      return this.leavePromise;
+    }
     try {
       this.send({ type: "leave" });
-      this.child.stdin?.end();
     } catch {
       // Ignore write-after-close races.
     }
-    const timer = setTimeout(() => {
-      if (!this.closed && this.child.exitCode === null) {
-        this.child.kill("SIGTERM");
+    this.leaving = true;
+    try {
+      this.child.stdin?.end();
+    } catch {
+      // Ignore close races.
+    }
+
+    this.leavePromise = new Promise<void>((resolve) => {
+      if (this.closed) {
+        resolve();
+        return;
       }
-    }, 2_500);
-    timer.unref?.();
+
+      let sigkillTimer: ReturnType<typeof setTimeout> | null = null;
+      const sigtermTimer = setTimeout(() => {
+        if (!this.closed && this.child.exitCode === null) {
+          try {
+            this.child.kill("SIGTERM");
+          } catch {
+            // Ignore ESRCH.
+          }
+          sigkillTimer = setTimeout(() => {
+            if (!this.closed && this.child.exitCode === null) {
+              try {
+                this.child.kill("SIGKILL");
+              } catch {
+                // Ignore ESRCH.
+              }
+            }
+          }, 2_500);
+          sigkillTimer.unref?.();
+        }
+      }, 2_500);
+      sigtermTimer.unref?.();
+
+      this.closeResolvers.push(() => {
+        clearTimeout(sigtermTimer);
+        if (sigkillTimer) {
+          clearTimeout(sigkillTimer);
+        }
+        resolve();
+      });
+    });
+
+    return this.leavePromise;
   }
 }
 

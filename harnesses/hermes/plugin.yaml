@@ -14,7 +14,6 @@ tools:
   - hyper_call_leave
   - hyper_call_status
   - hyper_call_say
-  - hyper_post_chat
   - hyper_call_tool
 hooks:
   - on_tool_start

@@ -21,7 +21,7 @@ Targets:
   cli           Download hyper-headless-cli into ~/.hyper/bin/hyper-headless-cli
   claude-code   Print native Claude Code marketplace install commands
   codex         Print native Codex marketplace install commands
-  opencode      Install @hypervideo/opencode-plugin tarball
+  opencode      Install @hypervideo/opencode-plugin into ~/.config/opencode
   pi            Install @hypervideo/pi-hyper via pi install
   antigravity   Extract Antigravity plugin into ~/.gemini/antigravity/plugins/hyper
   hermes        Extract pure-Python Hermes plugin into ~/.hermes/plugins/hyper
@@ -29,13 +29,14 @@ USAGE
 }
 
 install_headless_cli() {
-  local os arch triple dest
+  local os arch triple dest staging
   os="$(uname -s)"
   arch="$(uname -m)"
   case "${os}:${arch}" in
     Darwin:arm64) triple="aarch64-apple-darwin" ;;
     Darwin:x86_64) triple="x86_64-apple-darwin" ;;
     Linux:x86_64) triple="x86_64-unknown-linux-gnu" ;;
+    Linux:aarch64|Linux:arm64) triple="aarch64-unknown-linux-gnu" ;;
     *)
       echo "Unsupported platform ${os}/${arch}; build from source in hypervideo/hyper-plugins (worker/headless-cli)." >&2
       exit 1
@@ -43,12 +44,52 @@ install_headless_cli() {
   esac
   dest="${HYPER_BIN_DIR:-$HOME/.hyper/bin}"
   mkdir -p "$dest"
-  curl -fsSL "$CLI_RELEASE_BASE/hyper-headless-cli-${triple}.tar.gz" | tar -xz -C "$dest"
-  chmod +x "$dest/hyper-headless-cli"
+  staging="$(mktemp -d "${dest}/.hyper-headless-cli.XXXXXX")"
+  trap 'rm -rf "${staging:-}"' EXIT
+  curl -fsSL "$CLI_RELEASE_BASE/hyper-headless-cli-${triple}.tar.gz" | tar -xz -C "$staging"
+  if [ ! -f "$staging/hyper-headless-cli" ]; then
+    echo "Release archive did not contain hyper-headless-cli binary." >&2
+    exit 1
+  fi
+  chmod 755 "$staging/hyper-headless-cli"
+  mv -f "$staging/hyper-headless-cli" "$dest/hyper-headless-cli"
+  rm -rf "$staging"
+  staging=""
+  trap - EXIT
   echo "Installed hyper-headless-cli to $dest/hyper-headless-cli"
   echo "Next:"
   echo "  $dest/hyper-headless-cli login"
   echo "  $dest/hyper-headless-cli setup --provider openai-realtime --api-key-env OPENAI_API_KEY"
+}
+
+install_plugin_tarball() {
+  local url="$1"
+  local dest="$2"
+  local parent staging backup
+  parent="$(dirname "$dest")"
+  mkdir -p "$parent"
+  staging="$(mktemp -d "${parent}/.hyper-plugin-stage.XXXXXX")"
+  backup=""
+  trap 'rm -rf "${staging:-}"' EXIT
+
+  curl -fsSL "$url" | tar -xz -C "$staging"
+
+  if [ -e "$dest" ]; then
+    backup="${parent}/.hyper-plugin-old.$$.$RANDOM"
+    mv "$dest" "$backup"
+  fi
+  if mv "$staging" "$dest"; then
+    staging=""
+    if [ -n "$backup" ]; then
+      rm -rf "$backup"
+    fi
+  else
+    if [ -n "$backup" ] && [ -e "$backup" ] && [ ! -e "$dest" ]; then
+      mv "$backup" "$dest" || true
+    fi
+    exit 1
+  fi
+  trap - EXIT
 }
 
 case "$TARGET" in
@@ -78,8 +119,17 @@ Inside Codex: "Sign in to Hyper" (once), then "Join my Hyper call"
 MSG
     ;;
   opencode)
-    npm install "$PLUGINS_RELEASE_BASE/hypervideo-opencode-plugin.tgz"
-    echo 'Add "@hypervideo/opencode-plugin" to "plugin" in opencode.json, install hyper-headless-cli (`install.sh cli`), then run /hyper login and /hyper join.'
+    DEST="${HYPER_OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}"
+    mkdir -p "$DEST"
+    npm --prefix "$DEST" install --no-audit --no-fund "$PLUGINS_RELEASE_BASE/hypervideo-opencode-plugin.tgz"
+    cat <<MSG
+Installed @hypervideo/opencode-plugin into $DEST.
+Next:
+  1. Add "@hypervideo/opencode-plugin" to "plugin" in $DEST/opencode.json
+  2. Install hyper-headless-cli (once):
+     curl -fsSL https://raw.githubusercontent.com/hypervideo/hyper-agent-plugins/main/install.sh | bash -s -- cli
+  3. Inside OpenCode, run /hyper login (once), then /hyper join
+MSG
     ;;
   pi)
     pi install "git:github.com/hypervideo/hyper-agent-plugins"
@@ -87,14 +137,12 @@ MSG
     ;;
   antigravity)
     DEST="${HYPER_ANTIGRAVITY_PLUGIN_DIR:-$HOME/.gemini/antigravity/plugins/hyper}"
-    mkdir -p "$DEST"
-    curl -fsSL "$PLUGINS_RELEASE_BASE/hyper-antigravity-plugin.tar.gz" | tar -xz -C "$DEST"
+    install_plugin_tarball "$PLUGINS_RELEASE_BASE/hyper-antigravity-plugin.tar.gz" "$DEST"
     echo "Installed Antigravity plugin into $DEST (requires hyper-headless-cli via \`install.sh cli\`)."
     ;;
   hermes)
     DEST="${HYPER_HERMES_PLUGIN_DIR:-$HOME/.hermes/plugins/hyper}"
-    mkdir -p "$DEST"
-    curl -fsSL "$PLUGINS_RELEASE_BASE/hyper-hermes-plugin.tar.gz" | tar -xz -C "$DEST"
+    install_plugin_tarball "$PLUGINS_RELEASE_BASE/hyper-hermes-plugin.tar.gz" "$DEST"
     echo "Installed Hermes plugin into $DEST (pure Python stdlib + hyper-headless-cli)."
     ;;
   *)

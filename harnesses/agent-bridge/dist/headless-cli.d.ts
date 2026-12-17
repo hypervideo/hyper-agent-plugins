@@ -40,7 +40,11 @@ export declare function resolveHeadlessCliBinary(explicit?: string): string;
 export declare function buildHeadlessCliJoinArgs(options: HeadlessCliJoinOptions): string[];
 export declare class HyperHeadlessProcess extends EventEmitter {
     private readonly child;
+    private readonly onProcessExit;
     private closed;
+    private leaving;
+    private leavePromise;
+    private closeResolvers;
     private stderrTail;
     private constructor();
     static spawn(options?: HeadlessCliJoinOptions): HyperHeadlessProcess;
@@ -51,7 +55,7 @@ export declare class HyperHeadlessProcess extends EventEmitter {
     sendReply(taskId: string, spokenSummary: string, tileSummary?: string): void;
     sendFailed(taskId: string, error: string): void;
     sendSay(text: string): void;
-    leave(): void;
+    leave(): Promise<void>;
 }
 export type ReadyBridgeEvent = Extract<BridgeEvent, {
     readonly type: "ready";

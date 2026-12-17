@@ -20,4 +20,5 @@ export declare function queueIntoCodexThread(options: {
     readonly prompt: string;
     readonly fallbackCwd?: string;
     readonly log: (line: string) => void;
-}): void;
+    readonly onFailure?: (err: Error) => void;
+}): Promise<void>;

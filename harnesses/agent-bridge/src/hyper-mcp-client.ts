@@ -7,6 +7,10 @@
  * meeting context tools flow straight through Hyper's canonical MCP surface.
  */
 
+import { normalizeOrigin } from "./auth.js";
+
+const REQUESTED_MCP_PROTOCOL_VERSION = "2025-06-18";
+
 export interface McpToolDefinition {
   readonly name: string;
   readonly description?: string;
@@ -29,6 +33,15 @@ export interface HyperLiteMcpClientOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+class McpHttpError extends Error {
+  readonly status: number;
+
+  constructor(status: number, message: string) {
+    super(message);
+    this.status = status;
+  }
+}
+
 function parseSseJsonMessages(raw: string): Array<Record<string, unknown>> {
   const results: Array<Record<string, unknown>> = [];
   for (const block of raw.split(/\r?\n\r?\n/)) {
@@ -41,8 +54,14 @@ function parseSseJsonMessages(raw: string): Array<Record<string, unknown>> {
     const joined = dataLines.join("\n").trim();
     if (!joined) continue;
     try {
-      const parsed = JSON.parse(joined);
-      if (parsed && typeof parsed === "object") {
+      const parsed = JSON.parse(joined) as unknown;
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (item && typeof item === "object") {
+            results.push(item as Record<string, unknown>);
+          }
+        }
+      } else if (parsed && typeof parsed === "object") {
         results.push(parsed as Record<string, unknown>);
       }
     } catch {
@@ -59,11 +78,14 @@ export class HyperLiteMcpClient {
   private readonly clientVersion: string;
   private readonly fetchImpl: typeof fetch;
   private sessionId: string | null = null;
+  private protocolVersion: string | null = null;
   private nextId = 1;
   private initialized = false;
+  private initPromise: Promise<void> | null = null;
   private cachedTools: McpToolDefinition[] | null = null;
 
   constructor(options: HyperLiteMcpClientOptions) {
+    normalizeOrigin(options.url);
     this.url = options.url;
     this.accessToken = options.accessToken;
     this.clientName = options.clientName ?? "hyper-agent-plugin";
@@ -73,6 +95,13 @@ export class HyperLiteMcpClient {
 
   get mcpUrl(): string {
     return this.url;
+  }
+
+  private resetSessionState(): void {
+    this.initialized = false;
+    this.sessionId = null;
+    this.protocolVersion = null;
+    this.cachedTools = null;
   }
 
   private async postRpc(
@@ -86,6 +115,9 @@ export class HyperLiteMcpClient {
     };
     if (this.sessionId) {
       headers["mcp-session-id"] = this.sessionId;
+    }
+    if (this.protocolVersion) {
+      headers["mcp-protocol-version"] = this.protocolVersion;
     }
 
     const res = await this.fetchImpl(this.url, {
@@ -101,7 +133,10 @@ export class HyperLiteMcpClient {
 
     if (!res.ok) {
       const text = await res.text().catch(() => "");
-      throw new Error(`Hyper MCP HTTP ${res.status}: ${text || res.statusText}`);
+      throw new McpHttpError(
+        res.status,
+        `Hyper MCP HTTP ${res.status}: ${text || res.statusText}`,
+      );
     }
 
     if (!expectResponse || res.status === 202 || res.status === 204) {
@@ -123,7 +158,12 @@ export class HyperLiteMcpClient {
     } else {
       const parsed = JSON.parse(raw) as unknown;
       if (Array.isArray(parsed)) {
-        message = (parsed as Array<Record<string, unknown>>).find((m) => m.id === body.id);
+        const items = parsed.filter(
+          (m): m is Record<string, unknown> => Boolean(m && typeof m === "object"),
+        );
+        message =
+          items.find((m) => m.id === body.id) ??
+          items.find((m) => "result" in m || "error" in m);
       } else if (parsed && typeof parsed === "object") {
         message = parsed as Record<string, unknown>;
       }
@@ -141,83 +181,125 @@ export class HyperLiteMcpClient {
 
   async initialize(): Promise<void> {
     if (this.initialized) return;
-    await this.postRpc(
-      {
-        jsonrpc: "2.0",
-        id: this.nextId++,
-        method: "initialize",
-        params: {
-          protocolVersion: "2024-11-05",
-          capabilities: {},
-          clientInfo: {
-            name: this.clientName,
-            version: this.clientVersion,
+    if (this.initPromise) {
+      return await this.initPromise;
+    }
+
+    const run = (async () => {
+      const initMsg = await this.postRpc(
+        {
+          jsonrpc: "2.0",
+          id: this.nextId++,
+          method: "initialize",
+          params: {
+            protocolVersion: REQUESTED_MCP_PROTOCOL_VERSION,
+            capabilities: {},
+            clientInfo: {
+              name: this.clientName,
+              version: this.clientVersion,
+            },
           },
         },
-      },
-      true,
-    );
-    await this.postRpc(
-      {
-        jsonrpc: "2.0",
-        method: "notifications/initialized",
-        params: {},
-      },
-      false,
-    );
-    this.initialized = true;
+        true,
+      );
+      const initResult = initMsg?.result as { protocolVersion?: unknown } | undefined;
+      this.protocolVersion =
+        typeof initResult?.protocolVersion === "string" && initResult.protocolVersion.trim()
+          ? initResult.protocolVersion.trim()
+          : REQUESTED_MCP_PROTOCOL_VERSION;
+      await this.postRpc(
+        {
+          jsonrpc: "2.0",
+          method: "notifications/initialized",
+          params: {},
+        },
+        false,
+      );
+      this.initialized = true;
+    })();
+
+    this.initPromise = run;
+    try {
+      await run;
+    } catch (err) {
+      this.resetSessionState();
+      throw err;
+    } finally {
+      if (this.initPromise === run) {
+        this.initPromise = null;
+      }
+    }
   }
 
-  async listTools(options?: { readonly refresh?: boolean }): Promise<readonly McpToolDefinition[]> {
+  private async withSessionRetry<T>(operation: () => Promise<T>): Promise<T> {
     if (!this.initialized) {
       await this.initialize();
     }
-    if (!options?.refresh && this.cachedTools !== null) {
+    const activeSessionId = this.sessionId;
+    try {
+      return await operation();
+    } catch (err) {
+      if (err instanceof McpHttpError && err.status === 404) {
+        if (this.sessionId === activeSessionId) {
+          this.resetSessionState();
+        }
+        await this.initialize();
+        return await operation();
+      }
+      throw err;
+    }
+  }
+
+  async listTools(options?: { readonly refresh?: boolean }): Promise<readonly McpToolDefinition[]> {
+    if (!options?.refresh && this.initialized && this.cachedTools !== null) {
       return this.cachedTools;
     }
-    const msg = await this.postRpc(
-      {
-        jsonrpc: "2.0",
-        id: this.nextId++,
-        method: "tools/list",
-        params: {},
-      },
-      true,
-    );
-    const result = msg?.result as { tools?: McpToolDefinition[] } | undefined;
-    this.cachedTools = Array.isArray(result?.tools) ? result.tools : [];
-    return this.cachedTools;
+    return await this.withSessionRetry(async () => {
+      if (!options?.refresh && this.cachedTools !== null) {
+        return this.cachedTools;
+      }
+      const msg = await this.postRpc(
+        {
+          jsonrpc: "2.0",
+          id: this.nextId++,
+          method: "tools/list",
+          params: {},
+        },
+        true,
+      );
+      const result = msg?.result as { tools?: McpToolDefinition[] } | undefined;
+      this.cachedTools = Array.isArray(result?.tools) ? result.tools : [];
+      return this.cachedTools;
+    });
   }
 
   async callTool(
     name: string,
     args: Record<string, unknown> = {},
   ): Promise<McpToolCallResult> {
-    if (!this.initialized) {
-      await this.initialize();
-    }
-    const msg = await this.postRpc(
-      {
-        jsonrpc: "2.0",
-        id: this.nextId++,
-        method: "tools/call",
-        params: {
-          name,
-          arguments: args,
+    return await this.withSessionRetry(async () => {
+      const msg = await this.postRpc(
+        {
+          jsonrpc: "2.0",
+          id: this.nextId++,
+          method: "tools/call",
+          params: {
+            name,
+            arguments: args,
+          },
         },
-      },
-      true,
-    );
-    const result = msg?.result as McpToolCallResult | undefined;
-    if (!result || !Array.isArray(result.content)) {
-      return { content: [{ type: "text", text: JSON.stringify(result ?? {}) }] };
-    }
-    return result;
+        true,
+      );
+      const result = msg?.result as McpToolCallResult | undefined;
+      if (!result || !Array.isArray(result.content)) {
+        return { content: [{ type: "text", text: JSON.stringify(result ?? {}) }] };
+      }
+      return result;
+    });
   }
 
   close(): void {
-    this.initialized = false;
-    this.cachedTools = null;
-    this.sessionId = null;
+    this.initPromise = null;
+    this.resetSessionState();
   }
 }

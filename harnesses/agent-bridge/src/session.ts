@@ -15,7 +15,11 @@
  */
 
 import { EventEmitter } from "node:events";
-import { resolveHyperAccessToken } from "./auth.js";
+import {
+  DEFAULT_HYPER_API_URL,
+  normalizeOrigin,
+  resolveHyperAccessToken,
+} from "./auth.js";
 import {
   type ErrorBridgeEvent,
   type HeadlessCliJoinOptions,
@@ -120,6 +124,7 @@ export class HyperCallSession extends EventEmitter {
   private _listenMode: ListenMode = "manual";
   private _wakeWordAvailable = false;
   private _tasks: readonly AgentTask[] = [];
+  private receivedStateEvent = false;
 
   private constructor(
     proc: HyperHeadlessProcess,
@@ -132,6 +137,7 @@ export class HyperCallSession extends EventEmitter {
     this.options = options;
 
     proc.on("state", (ev: StateBridgeEvent) => {
+      this.receivedStateEvent = true;
       this._tileState = ev.state;
       this._listening = ev.listening;
       this._listenMode = ev.listen_mode;
@@ -174,12 +180,53 @@ export class HyperCallSession extends EventEmitter {
   }
 
   static async connect(options: HyperCallSessionOptions): Promise<HyperCallSession> {
+    const rawApiUrl = options.apiUrl?.trim() || undefined;
+    const validatedApiUrl = rawApiUrl ? normalizeOrigin(rawApiUrl) : undefined;
+    const rawMcpUrl = options.mcpUrl?.trim() || undefined;
+    const validatedMcpOrigin = rawMcpUrl ? normalizeOrigin(rawMcpUrl) : undefined;
+    const explicitToken = options.accessToken?.trim() || undefined;
+
+    let mcpClient: HyperLiteMcpClient | null = null;
+    if (options.mcpClient !== undefined) {
+      mcpClient = options.mcpClient;
+    } else if (explicitToken) {
+      const envApiUrl = process.env.HYPER_API_URL?.trim() || undefined;
+      const targetOrigin =
+        validatedApiUrl ?? (envApiUrl ? normalizeOrigin(envApiUrl) : DEFAULT_HYPER_API_URL);
+      const mcpUrl = rawMcpUrl ?? `${targetOrigin}/mcp`;
+      mcpClient = new HyperLiteMcpClient({
+        url: mcpUrl,
+        accessToken: explicitToken,
+        clientName: options.identity.name,
+        clientVersion: options.identity.version,
+      });
+    } else {
+      const creds = resolveHyperAccessToken({
+        apiUrl: validatedApiUrl,
+        authPath: options.authPath,
+      });
+      const mcpUrl = rawMcpUrl ?? (creds ? `${creds.apiUrl}/mcp` : null);
+      if (creds && mcpUrl) {
+        if (validatedMcpOrigin && validatedMcpOrigin !== creds.apiUrl) {
+          throw new Error(
+            `Refusing to send stored Hyper credentials for ${creds.apiUrl} to different MCP origin ${validatedMcpOrigin}.`,
+          );
+        }
+        mcpClient = new HyperLiteMcpClient({
+          url: mcpUrl,
+          accessToken: creds.accessToken,
+          clientName: options.identity.name,
+          clientVersion: options.identity.version,
+        });
+      }
+    }
+
     const cliOpts: HeadlessCliJoinOptions = {
       cliBin: options.cliBin,
       command: options.cliCommand,
       displayName: options.identity.title || options.identity.name,
       wakeNames: options.identity.wakeNames,
-      apiUrl: options.apiUrl,
+      apiUrl: validatedApiUrl,
       sessionId: options.sessionId,
       meetingCode: options.meetingCode,
       configPath: options.configPath,
@@ -190,34 +237,13 @@ export class HyperCallSession extends EventEmitter {
     };
 
     const proc = HyperHeadlessProcess.spawn(cliOpts);
-
-    let mcpClient: HyperLiteMcpClient | null = null;
-    if (options.mcpClient !== undefined) {
-      mcpClient = options.mcpClient;
-    } else {
-      const creds = resolveHyperAccessToken({
-        apiUrl: options.apiUrl,
-        authPath: options.authPath,
-      });
-      const token = options.accessToken ?? creds?.accessToken;
-      const mcpUrl = options.mcpUrl ?? (creds ? `${creds.apiUrl}/mcp` : null);
-      if (token && mcpUrl) {
-        mcpClient = new HyperLiteMcpClient({
-          url: mcpUrl,
-          accessToken: token,
-          clientName: options.identity.name,
-          clientVersion: options.identity.version,
-        });
-      }
-    }
-
     const session = new HyperCallSession(proc, mcpClient, options);
 
     const readyEvent = await new Promise<ReadyBridgeEvent>((resolve, reject) => {
       const timeoutMs = options.readyTimeoutMs ?? 30_000;
       const timer = setTimeout(() => {
         cleanup();
-        proc.leave();
+        void proc.leave();
         reject(new Error(`Timed out waiting for hyper-headless-cli to join call (${timeoutMs}ms)`));
       }, timeoutMs);
       timer.unref?.();
@@ -261,6 +287,13 @@ export class HyperCallSession extends EventEmitter {
       }
     }
 
+    if (session._phase === "closed") {
+      mcpClient?.close();
+      throw new Error(
+        `hyper-headless-cli exited before session became ready (${proc.lastStderr || "closed"})`,
+      );
+    }
+
     const info: HyperCallSessionReadyInfo = {
       sessionId: readyEvent.session_id,
       meetingCode: readyEvent.meeting_code,
@@ -274,10 +307,21 @@ export class HyperCallSession extends EventEmitter {
     };
 
     session._readyInfo = info;
-    session._wakeWordAvailable = readyEvent.wake_word_available;
-    session._listenMode = readyEvent.wake_word_available ? "wakeWord" : "manual";
-    session._phase = "ready";
-    await options.onReady?.(info);
+    if (!session.receivedStateEvent) {
+      session._wakeWordAvailable = readyEvent.wake_word_available;
+      session._listenMode = readyEvent.wake_word_available ? "wakeWord" : "manual";
+    }
+    if (session._phase === "connecting") {
+      session._phase = "ready";
+    }
+
+    try {
+      await options.onReady?.(info);
+    } catch (err) {
+      await session.disconnect();
+      throw err;
+    }
+
     return session;
   }
 
@@ -339,14 +383,14 @@ export class HyperCallSession extends EventEmitter {
   }
 
   /** Gracefully leaves the call and shuts down `hyper-headless-cli`. */
-  disconnect(): void {
+  disconnect(): Promise<void> {
     this._phase = "closed";
     for (const [, controller] of this.activeTurns) {
       controller.abort(new Error("Disconnected by user"));
     }
     this.activeTurns.clear();
     this.mcp?.close();
-    this.proc.leave();
+    return this.proc.leave();
   }
 
   private log(line: string): void {
@@ -401,11 +445,20 @@ export class HyperCallSession extends EventEmitter {
       if (typeof raw === "string") {
         if (raw.trim()) {
           this.proc.sendReply(ev.task_id, raw.trim());
+        } else {
+          this.proc.sendFailed(ev.task_id, "Agent returned an empty response.");
         }
       } else if (raw && typeof raw === "object") {
-        if (raw.stopReason !== "cancelled" && raw.answer?.trim()) {
-          this.proc.sendReply(ev.task_id, raw.answer.trim(), raw.tileSummary);
+        if (raw.stopReason === "cancelled") {
+          return;
         }
+        if (raw.answer?.trim()) {
+          this.proc.sendReply(ev.task_id, raw.answer.trim(), raw.tileSummary);
+        } else {
+          this.proc.sendFailed(ev.task_id, "Agent returned an empty response.");
+        }
+      } else {
+        this.proc.sendFailed(ev.task_id, "Agent returned an empty response.");
       }
     } catch (err) {
       if (!controller.signal.aborted) {

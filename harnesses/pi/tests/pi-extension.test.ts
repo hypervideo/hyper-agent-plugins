@@ -25,15 +25,15 @@ describe("@hypervideo/pi-hyper extension", () => {
   });
 
   it("handles /hyper join via hyper-headless-cli, updates TUI status, drives sendUserMessage, streams progress, and calls canonical /mcp", async () => {
-    const chatLog: string[] = [];
+    const docQueries: string[] = [];
     env = new MockHeadlessEnv({
       mcpTools: [
         {
-          name: "post_chat",
-          description: "Post chat",
-          inputSchema: { type: "object", properties: { text: { type: "string" } } },
+          name: "hyper_list_documents",
+          description: "List workspace documents",
+          inputSchema: { type: "object", properties: { query: { type: "string" } } },
           handler: (args) => {
-            chatLog.push(String(args.text ?? ""));
+            docQueries.push(String(args.query ?? ""));
             return { content: [{ type: "text", text: "ok" }] };
           },
         },
@@ -53,13 +53,14 @@ describe("@hypervideo/pi-hyper extension", () => {
     const tools = new Map<string, PiToolDefinition>();
     const sentMessages: string[] = [];
     const statuses: Array<string | undefined> = [];
+    const notifications: Array<{ msg: string; level?: string }> = [];
 
     const ctx: PiExtensionContext = {
       cwd: process.cwd(),
       ui: {
         setStatus: (_k, text) => statuses.push(text),
         setWidget: () => {},
-        notify: () => {},
+        notify: (msg, level) => notifications.push({ msg, level }),
       },
       abort: () => {},
     };
@@ -92,16 +93,23 @@ describe("@hypervideo/pi-hyper extension", () => {
     });
     extension(api);
     assert.ok(commands.has("hyper"));
-    assert.ok(tools.has("hyper_post_chat"));
+    assert.ok(tools.has("hyper_call_tool"));
+    assert.ok(!tools.has("hyper_post_chat"));
 
     await commands.get("hyper")!("join", ctx);
     const conn = await env.waitForConnection();
     assert.ok(statuses.some((s) => s?.includes("live")));
 
     await tools
-      .get("hyper_post_chat")!
-      .execute("tc-1", { text: "Hello from Pi" }, undefined, undefined, ctx);
-    assert.deepEqual(chatLog, ["Hello from Pi"]);
+      .get("hyper_call_tool")!
+      .execute(
+        "tc-1",
+        { name: "hyper_list_documents", arguments: { query: "prs" } },
+        undefined,
+        undefined,
+        ctx,
+      );
+    assert.deepEqual(docQueries, ["prs"]);
 
     conn.emit({
       type: "task_received",
@@ -131,5 +139,131 @@ describe("@hypervideo/pi-hyper extension", () => {
     await commands.get("hyper")!("leave", ctx);
     await conn.waitForCommand((c) => c.type === "leave");
     assert.equal(statuses.at(-1), undefined);
+    assert.ok(notifications.length > 0);
+  });
+
+  it("handles sendUserMessage errors, ignores unrelated prior agent_end, aborts on disconnect, and catches /hyper errors", async () => {
+    env = new MockHeadlessEnv();
+    await env.start();
+    Object.assign(process.env, env.env);
+
+    const listeners = new Map<
+      string,
+      Array<(e: PiEventPayload, ctx: PiExtensionContext) => void | Promise<void>>
+    >();
+    const commands = new Map<
+      string,
+      (args: string, ctx: PiExtensionContext) => Promise<void> | void
+    >();
+    let throwNextSend = true;
+    let abortCalls = 0;
+    const notifications: Array<{ msg: string; level?: string }> = [];
+
+    const ctx: PiExtensionContext = {
+      cwd: process.cwd(),
+      isIdle: () => true,
+      ui: {
+        setStatus: () => {},
+        setWidget: () => {},
+        notify: (msg, level) => notifications.push({ msg, level }),
+      },
+      abort: () => {
+        abortCalls += 1;
+      },
+    };
+
+    const emit = async (event: string, payload: PiEventPayload) => {
+      for (const fn of listeners.get(event) ?? []) {
+        await fn(payload, ctx);
+      }
+    };
+
+    const api: PiExtensionAPI = {
+      on: (event, fn) => {
+        const arr = listeners.get(event) ?? [];
+        arr.push(fn);
+        listeners.set(event, arr);
+      },
+      registerCommand: (name, def) => commands.set(name, def.handler),
+      registerTool: () => {},
+      sendUserMessage: () => {
+        if (throwNextSend) {
+          throwNextSend = false;
+          throw new Error("queue full");
+        }
+      },
+    };
+
+    const extension = createHyperPiExtension({
+      cliCommand: env.cliCommand,
+      mcpClient: null,
+    });
+    extension(api);
+
+    // /hyper login with an invalid insecure URL notifies error instead of throwing unhandled rejection.
+    await commands.get("hyper")!("login http://evil.example.com", ctx);
+    assert.ok(notifications.some((n) => n.level === "error" && n.msg.includes("Hyper command failed")));
+
+    await commands.get("hyper")!("join", ctx);
+    const conn = await env.waitForConnection();
+
+    // 1) sendUserMessage throwing fails task_1 cleanly without wedging serializePrompts.
+    conn.emit({
+      type: "task_received",
+      task_id: "task-err-1",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "First",
+      recent_transcript: "",
+    });
+    const failed = await conn.waitForCommand((c) => c.type === "task_failed");
+    assert.equal(failed.type === "task_failed" ? failed.task_id : "", "task-err-1");
+
+    // 2) Simulate an unrelated Pi turn already in progress before task_2 arrives.
+    await emit("agent_start", {});
+    conn.emit({
+      type: "task_received",
+      task_id: "task-busy-2",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Second",
+      recent_transcript: "",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    // Unrelated prior run finishes without our marker -> must be ignored!
+    await emit("agent_end", {
+      messages: [{ role: "assistant", content: "Old unrelated reply" }],
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(
+      conn.commands.some((c) => c.type === "task_reply" && c.task_id === "task-busy-2"),
+      false,
+    );
+
+    // Now our turn runs and finishes -> triggers task_reply with our answer.
+    await emit("agent_start", {});
+    await emit("message_end", {
+      message: { role: "assistant", content: "Actual second answer" },
+    });
+    await emit("agent_end", {});
+
+    const reply = await conn.waitForCommand(
+      (c) => c.type === "task_reply" && c.task_id === "task-busy-2",
+    );
+    assert.equal(reply.type === "task_reply" ? reply.spoken_summary : "", "Actual second answer");
+
+    // 3) Start task_3, then disconnect -> must invoke ctx.abort().
+    conn.emit({
+      type: "task_received",
+      task_id: "task-abort-3",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Third",
+      recent_transcript: "",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    await commands.get("hyper")!("leave", ctx);
+    assert.equal(abortCalls, 1);
   });
 });
