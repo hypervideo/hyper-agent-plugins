@@ -200,6 +200,144 @@ describe("OAuth Device Flow + Active Sessions + Codex Queue", () => {
     );
   });
 
+  it("re-registers once on cached invalid_client, rejects empty OAuth fields, and preserves shared parent dir permissions", async () => {
+    const sharedDir = mkdtempSync(join(tmpdir(), "hyper-auth-shared-"));
+    tempDirs.push(sharedDir);
+    chmodSync(sharedDir, 0o755);
+
+    const sharedAuthPath = join(sharedDir, "auth.json");
+    const hyperSubAuthPath = join(sharedDir, ".hyper", "auth.json");
+
+    let registerCalls = 0;
+    let deviceCodeMode: "normal" | "empty_fields" = "normal";
+    let tokenEmptyOnce = false;
+    const seenClientIds: string[] = [];
+
+    const server = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const base = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+
+      if (req.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ authorization_servers: [base], resource: `${base}/mcp` }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/auth/mcp/register") {
+        registerCalls += 1;
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ client_id: `fresh_client_${registerCalls}` }));
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/auth/mcp/device/code") {
+        const form = new URLSearchParams(await readBody(req));
+        const cid = form.get("client_id") ?? "";
+        seenClientIds.push(cid);
+        if (cid === "stale_cached_client") {
+          res.writeHead(400, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_client", error_description: "Unknown client" }));
+          return;
+        }
+        if (deviceCodeMode === "empty_fields") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              device_code: "",
+              user_code: "   ",
+              verification_uri: "",
+              interval: 1,
+              expires_in: 60,
+            }),
+          );
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            device_code: "dev_retry_ok",
+            user_code: "RTRY-9999",
+            verification_uri: `${base}/oauth/mcp/device`,
+            interval: 1,
+            expires_in: 60,
+          }),
+        );
+        return;
+      }
+
+      if (req.method === "POST" && url.pathname === "/v1/auth/mcp/token") {
+        if (tokenEmptyOnce) {
+          tokenEmptyOnce = false;
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ access_token: "   ", expires_in: 3600 }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ access_token: "valid_retry_tok", expires_in: 3600 }));
+        return;
+      }
+
+      res.writeHead(404).end();
+    });
+
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const port = (server.address() as { port: number }).port;
+    const apiUrl = `http://127.0.0.1:${port}`;
+
+    try {
+      // Save stale cached client into existing 0o755 shared dir -> must NOT chmod sharedDir to 0o700!
+      saveStoredAuth(
+        {
+          apiUrl,
+          authUrl: apiUrl,
+          clientId: "stale_cached_client",
+          accessToken: "old_tok",
+          expiresAtMs: Date.now() - 1000,
+        },
+        sharedAuthPath,
+      );
+      assert.equal(statSync(sharedDir).mode & 0o777, 0o755);
+      assert.equal(statSync(sharedAuthPath).mode & 0o777, 0o600);
+
+      // Saving into a Hyper-owned `.hyper` subdir DOES tighten `.hyper` to 0o700.
+      saveStoredAuth(
+        {
+          apiUrl,
+          authUrl: apiUrl,
+          clientId: "stale_cached_client",
+          accessToken: "old_tok",
+          expiresAtMs: Date.now() - 1000,
+        },
+        hyperSubAuthPath,
+      );
+      assert.equal(statSync(join(sharedDir, ".hyper")).mode & 0o777, 0o700);
+      assert.equal(statSync(sharedDir).mode & 0o777, 0o755);
+
+      // Reused cached client fails with invalid_client -> re-registers once and succeeds.
+      const start = await startDeviceLogin({ apiUrl, authPath: sharedAuthPath });
+      assert.equal(registerCalls, 1);
+      assert.deepEqual(seenClientIds, ["stale_cached_client", "fresh_client_1"]);
+      assert.equal(start.clientId, "fresh_client_1");
+      assert.equal(start.userCode, "RTRY-9999");
+
+      // Empty access_token on 200 OK MUST be rejected.
+      tokenEmptyOnce = true;
+      await assert.rejects(
+        () => pollDeviceLogin(start, { authPath: sharedAuthPath }),
+        /empty access_token/,
+      );
+
+      // Empty device_code/user_code/verification_uri MUST be rejected.
+      deviceCodeMode = "empty_fields";
+      await assert.rejects(
+        () => startDeviceLogin({ apiUrl, authPath: sharedAuthPath }),
+        /incomplete response/,
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   it("parses >4KB Codex rollout first lines, falls back to filename UUID, and sends task_failed when codex queue exits non-zero", async () => {
     const codexHome = mkdtempSync(join(tmpdir(), "hyper-codex-large-"));
     tempDirs.push(codexHome);

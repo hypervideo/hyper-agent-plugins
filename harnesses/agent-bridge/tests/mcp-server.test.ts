@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { PassThrough } from "node:stream";
 import { afterEach, describe, it } from "node:test";
 import { HyperLiteMcpClient } from "../src/hyper-mcp-client.js";
@@ -297,5 +298,94 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headle
     assert.ok(nextPayload.prompt.includes("Summarize the diff"));
 
     await server.close();
+  });
+
+  it("memoizes close(), serializes hyper_call_leave behind in-flight join, and guards concurrent/post-close hyper_call_login", async () => {
+    env = new MockHeadlessEnv({ autoReady: false });
+    await env.start();
+    Object.assign(process.env, env.env);
+
+    const { server, rpc } = createHarness("standard", env);
+    await rpc("initialize", { protocolVersion: "2025-06-18", capabilities: {} });
+
+    // Start a join that hangs waiting for `ready`, then call hyper_call_leave concurrently.
+    const joinPromise = rpc("tools/call", { name: "hyper_call_join", arguments: {} });
+    await env.waitForConnection();
+    const leaveRes = await rpc("tools/call", { name: "hyper_call_leave", arguments: {} });
+    const leavePayload = JSON.parse(
+      (leaveRes.result as { content: Array<{ text: string }> }).content[0]!.text,
+    ) as { disconnected: boolean };
+    assert.equal(leavePayload.disconnected, true);
+
+    const joinRes = await joinPromise;
+    assert.equal((joinRes.result as { isError?: boolean }).isError, true);
+
+    // Concurrent hyper_call_login + close() while startDeviceLogin is in flight must not spawn a stray poller.
+    let tokenPollCount = 0;
+    let releaseDeviceCode: (() => void) | null = null;
+    const authServer = createServer(async (req: IncomingMessage, res: ServerResponse) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      const base = `http://127.0.0.1:${(authServer.address() as { port: number }).port}`;
+      if (req.method === "GET" && url.pathname === "/.well-known/oauth-protected-resource/mcp") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ authorization_servers: [base] }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/auth/mcp/register") {
+        res.writeHead(201, { "content-type": "application/json" });
+        res.end(JSON.stringify({ client_id: "login_guard_client" }));
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/auth/mcp/device/code") {
+        await new Promise<void>((resolve) => {
+          releaseDeviceCode = resolve;
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            device_code: "dev_guard_1",
+            user_code: "GRD1-2345",
+            verification_uri: `${base}/oauth/mcp/device`,
+            interval: 1,
+            expires_in: 60,
+          }),
+        );
+        return;
+      }
+      if (req.method === "POST" && url.pathname === "/v1/auth/mcp/token") {
+        tokenPollCount += 1;
+        res.writeHead(400, { "content-type": "application/json" });
+        res.end(JSON.stringify({ error: "authorization_pending" }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolve) => authServer.listen(0, "127.0.0.1", resolve));
+    const authBase = `http://127.0.0.1:${(authServer.address() as { port: number }).port}`;
+
+    try {
+      const loginPromise = rpc("tools/call", {
+        name: "hyper_call_login",
+        arguments: { api_url: authBase, auth_url: authBase },
+      });
+      for (let i = 0; i < 40 && !releaseDeviceCode; i++) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+
+      // Concurrent server.close() calls must return the exact same memoized teardown promise
+      // AND invalidate the in-flight login before pollDeviceLogin is ever started!
+      const p1 = server.close();
+      const p2 = server.close();
+      assert.equal(p1, p2);
+      await p1;
+
+      (releaseDeviceCode as (() => void) | null)?.();
+      const loginRes = await loginPromise;
+      assert.equal((loginRes.result as { isError?: boolean }).isError, true);
+      assert.equal(tokenPollCount, 0);
+    } finally {
+      (releaseDeviceCode as (() => void) | null)?.();
+      await new Promise<void>((resolve) => authServer.close(() => resolve()));
+    }
   });
 });

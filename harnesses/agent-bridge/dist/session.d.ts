@@ -7,8 +7,9 @@
  *  - Spawns `hyper-headless-cli join --stdio-bridge` for attested `Agent`
  *    workload admission, canonical transcription wake-word, local duplex voice,
  *    and Hyper Core bidirectional tile signaling (`agent` / `agent-control`).
- *  - Opens `HyperLiteMcpClient` against `${apiUrl}/mcp` so meeting tools (chat,
- *    canvas, docs, meeting context) execute through Hyper's canonical MCP API.
+ *  - Opens `HyperLiteMcpClient` against `${apiUrl}/mcp` so canonical Hyper tools
+ *    (documents, canvases, meetings, transcripts, summaries, links, files,
+ *    calendars, workspaces) execute through Hyper's canonical MCP API.
  *  - Delivers incoming `task_received` events to the harness's `onPrompt`
  *    handler and forwards live progress (`task_progress`), spoken answers
  *    (`task_reply`), and failures (`task_failed`) back to the tile & voice model.
@@ -73,6 +74,10 @@ export interface HyperCallSessionOptions {
     readonly serializePrompts?: boolean;
     /** Called once `hyper-headless-cli` emits `ready` and MCP tools are discovered. */
     readonly onReady?: (info: HyperCallSessionReadyInfo) => void | Promise<void>;
+    /** Called if the underlying `hyper-headless-cli` process closes (including during `connect()`). */
+    readonly onClose?: (code: number, reason: string) => void;
+    /** Optional AbortSignal to cancel an in-flight `connect()` attempt. */
+    readonly signal?: AbortSignal;
     /** Handles each incoming spoken/voice-delegated task from the call. */
     readonly onPrompt: (turn: PromptTurnContext) => Promise<HarnessTurnResult | string | void>;
     /** Ready handshake timeout in milliseconds (default 30s). */
@@ -87,6 +92,7 @@ export declare class HyperCallSession extends EventEmitter {
     private readonly options;
     private readonly activeTurns;
     private promptQueue;
+    private pendingTasks;
     private _phase;
     private _readyInfo;
     private _tileState;
@@ -109,10 +115,13 @@ export declare class HyperCallSession extends EventEmitter {
     say(text: string): void;
     /** Lists tools exposed by `hyper-lite`'s canonical `/mcp` server. */
     listMeetingTools(refresh?: boolean): Promise<readonly McpToolDefinition[]>;
-    /** Invokes a tool on `hyper-lite`'s canonical `/mcp` server (chat, canvas, docs, etc.). */
+    /** Invokes a tool on `hyper-lite`'s canonical `/mcp` server (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces). */
     callMeetingTool(name: string, args?: Record<string, unknown>): Promise<McpToolCallResult>;
     /** Gracefully leaves the call and shuts down `hyper-headless-cli`. */
     disconnect(): Promise<void>;
+    private isClosed;
+    private dispatchTask;
+    private drainPendingTasks;
     private log;
     private buildSystemInstructions;
     private handleTask;

@@ -266,4 +266,130 @@ describe("@hypervideo/pi-hyper extension", () => {
     await commands.get("hyper")!("leave", ctx);
     assert.equal(abortCalls, 1);
   });
+
+  it("steered turn agent_end ignores pre-marker assistant text and timeout calls ctx.abort()", async () => {
+    env = new MockHeadlessEnv();
+    await env.start();
+    Object.assign(process.env, env.env);
+
+    const listeners = new Map<
+      string,
+      Array<(e: PiEventPayload, ctx: PiExtensionContext) => void | Promise<void>>
+    >();
+    const commands = new Map<
+      string,
+      (args: string, ctx: PiExtensionContext) => Promise<void> | void
+    >();
+    let abortCalls = 0;
+
+    const ctx: PiExtensionContext = {
+      cwd: process.cwd(),
+      isIdle: () => true,
+      ui: {
+        setStatus: () => {},
+        setWidget: () => {},
+        notify: () => {},
+      },
+      abort: () => {
+        abortCalls += 1;
+      },
+    };
+
+    const emit = async (event: string, payload: PiEventPayload) => {
+      for (const fn of listeners.get(event) ?? []) {
+        await fn(payload, ctx);
+      }
+    };
+
+    const api: PiExtensionAPI = {
+      on: (event, fn) => {
+        const arr = listeners.get(event) ?? [];
+        arr.push(fn);
+        listeners.set(event, arr);
+      },
+      registerCommand: (name, def) => commands.set(name, def.handler),
+      registerTool: () => {},
+      sendUserMessage: () => {},
+    };
+
+    const extension = createHyperPiExtension({
+      cliCommand: env.cliCommand,
+      mcpClient: null,
+      turnTimeoutMs: 80,
+    });
+    extension(api);
+
+    await commands.get("hyper")!("join", ctx);
+    const conn = await env.waitForConnection();
+
+    // 1) Steered turn finishes with ONLY pre-marker assistant text in event.messages:
+    //    must NEVER leak that pre-marker assistant reply!
+    await emit("agent_start", {});
+    conn.emit({
+      type: "task_received",
+      task_id: "task-steer-pre",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Steered without post-marker reply",
+      recent_transcript: "",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    await emit("agent_end", {
+      messages: [
+        { role: "user", content: "unrelated earlier user prompt" },
+        { role: "assistant", content: "LEAKED PRE-MARKER ASSISTANT TEXT" },
+        { role: "user", content: "[Hyper Call Task task-steer-pre]\nSteered prompt" },
+      ],
+    });
+    const reply1 = await conn.waitForCommand(
+      (c) => c.type === "task_reply" && c.task_id === "task-steer-pre",
+    );
+    assert.equal(reply1.type, "task_reply");
+    if (reply1.type === "task_reply") {
+      assert.ok(!reply1.spoken_summary.includes("LEAKED PRE-MARKER"));
+      assert.equal(reply1.spoken_summary, "Done.");
+    }
+
+    // 2) Steered turn with BOTH pre-marker and post-marker assistant messages picks post-marker only.
+    await emit("agent_start", {});
+    conn.emit({
+      type: "task_received",
+      task_id: "task-steer-post",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Steered with post-marker reply",
+      recent_transcript: "",
+    });
+    await new Promise((r) => setTimeout(r, 30));
+
+    await emit("agent_end", {
+      messages: [
+        { role: "assistant", content: "OLD PRE-MARKER TEXT" },
+        { role: "user", content: "[Hyper Call Task task-steer-post]\nSteered prompt" },
+        { role: "assistant", content: "POST-MARKER ANSWER" },
+      ],
+    });
+    const reply2 = await conn.waitForCommand(
+      (c) => c.type === "task_reply" && c.task_id === "task-steer-post",
+    );
+    assert.equal(reply2.type === "task_reply" ? reply2.spoken_summary : "", "POST-MARKER ANSWER");
+
+    // 3) Turn timeout invokes ctx.abort() before sending task_failed.
+    conn.emit({
+      type: "task_received",
+      task_id: "task-timeout-1",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Hang forever",
+      recent_transcript: "",
+    });
+    const failed = await conn.waitForCommand(
+      (c) => c.type === "task_failed" && c.task_id === "task-timeout-1",
+    );
+    assert.equal(failed.type, "task_failed");
+    assert.equal(abortCalls, 1);
+
+    await commands.get("hyper")!("leave", ctx);
+  });
 });

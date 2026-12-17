@@ -11,6 +11,7 @@ import { randomBytes } from "node:crypto";
 import {
   chmodSync,
   closeSync,
+  existsSync,
   mkdirSync,
   openSync,
   readFileSync,
@@ -19,7 +20,7 @@ import {
   writeSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 
 export const DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video";
 export const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
@@ -113,11 +114,15 @@ export function saveStoredAuth(
 ): void {
   const absPath = resolve(authPath);
   const dir = dirname(absPath);
+  const dirExisted = existsSync(dir);
   mkdirSync(dir, { recursive: true, mode: 0o700 });
-  try {
-    chmodSync(dir, 0o700);
-  } catch {
-    // Best-effort tightening on existing directories.
+  const dirName = basename(dir);
+  if (!dirExisted || dirName === ".hyper" || dirName === "hyper") {
+    try {
+      chmodSync(dir, 0o700);
+    } catch {
+      // Best-effort tightening on newly created or Hyper-owned directories.
+    }
   }
 
   const tmpPath = join(dir, `.auth.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
@@ -222,10 +227,11 @@ async function registerClient(authUrl: string): Promise<string> {
     throw new Error(`OAuth client registration failed (${res.status}): ${text}`);
   }
   const json = (await res.json()) as { client_id?: unknown };
-  if (typeof json.client_id !== "string" || !json.client_id) {
+  const clientId = typeof json.client_id === "string" ? json.client_id.trim() : "";
+  if (!clientId) {
     throw new Error("OAuth client registration returned no client_id.");
   }
-  return json.client_id;
+  return clientId;
 }
 
 export async function startDeviceLogin(options?: {
@@ -240,29 +246,54 @@ export async function startDeviceLogin(options?: {
   const authUrl = rawAuthUrl ? normalizeOrigin(rawAuthUrl) : await discoverAuthOrigin(apiUrl);
 
   const existing = loadStoredAuth(options?.authPath);
-  const clientId =
-    existing && existing.authUrl === authUrl && existing.clientId
-      ? existing.clientId
-      : await registerClient(authUrl);
+  const cachedClientId =
+    existing && existing.authUrl === authUrl ? nonEmpty(existing.clientId) : undefined;
+  let usedCachedClient = Boolean(cachedClientId);
+  let clientId = cachedClientId ?? (await registerClient(authUrl));
 
-  const form = new URLSearchParams({
-    client_id: clientId,
-    resource: `${apiUrl}/mcp`,
-    scope: AGENT_OAUTH_SCOPES,
-  });
+  const requestDeviceCode = async (cid: string) => {
+    const form = new URLSearchParams({
+      client_id: cid,
+      resource: `${apiUrl}/mcp`,
+      scope: AGENT_OAUTH_SCOPES,
+    });
+    const res = await fetch(`${authUrl}/v1/auth/mcp/device/code`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        accept: "application/json",
+      },
+      body: form.toString(),
+    });
+    const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+    return { res, json };
+  };
 
-  const res = await fetch(`${authUrl}/v1/auth/mcp/device/code`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      accept: "application/json",
-    },
-    body: form.toString(),
-  });
-  const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  let { res, json } = await requestDeviceCode(clientId);
+  if (!res.ok && usedCachedClient && json.error === "invalid_client") {
+    usedCachedClient = false;
+    clientId = await registerClient(authUrl);
+    ({ res, json } = await requestDeviceCode(clientId));
+  }
+
   if (!res.ok) {
     throw new Error(
       `Device login start failed (${res.status}): ${String(json.error_description ?? json.error ?? res.statusText)}`,
+    );
+  }
+
+  const deviceCode = typeof json.device_code === "string" ? json.device_code.trim() : "";
+  const userCode = typeof json.user_code === "string" ? json.user_code.trim() : "";
+  const verificationUri =
+    typeof json.verification_uri === "string" ? json.verification_uri.trim() : "";
+  const verificationUriComplete =
+    typeof json.verification_uri_complete === "string" && json.verification_uri_complete.trim()
+      ? json.verification_uri_complete.trim()
+      : verificationUri;
+
+  if (!deviceCode || !userCode || !verificationUri) {
+    throw new Error(
+      "Device login start returned an incomplete response (missing device_code, user_code, or verification_uri).",
     );
   }
 
@@ -270,12 +301,10 @@ export async function startDeviceLogin(options?: {
     apiUrl,
     authUrl,
     clientId,
-    deviceCode: String(json.device_code ?? ""),
-    userCode: String(json.user_code ?? ""),
-    verificationUri: String(json.verification_uri ?? ""),
-    verificationUriComplete: String(
-      json.verification_uri_complete ?? json.verification_uri ?? "",
-    ),
+    deviceCode,
+    userCode,
+    verificationUri,
+    verificationUriComplete,
     intervalSeconds:
       typeof json.interval === "number" && json.interval >= 1 ? json.interval : 5,
     expiresInSeconds:
@@ -334,7 +363,11 @@ export async function pollDeviceLogin(
     });
     const json = (await res.json().catch(() => ({}))) as Record<string, unknown>;
 
-    if (res.ok && typeof json.access_token === "string") {
+    if (res.ok) {
+      const accessToken = typeof json.access_token === "string" ? json.access_token.trim() : "";
+      if (!accessToken) {
+        throw new Error("Device token exchange succeeded but returned an empty access_token.");
+      }
       if (options?.signal?.aborted) {
         throw new Error("Cancelled");
       }
@@ -346,7 +379,7 @@ export async function pollDeviceLogin(
         apiUrl: start.apiUrl,
         authUrl: start.authUrl,
         clientId: start.clientId,
-        accessToken: json.access_token,
+        accessToken,
         expiresAtMs: Date.now() + expiresIn * 1000,
       };
       saveStoredAuth(stored, options?.authPath);

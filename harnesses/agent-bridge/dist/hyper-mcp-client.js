@@ -3,8 +3,9 @@
  * canonical `/mcp` server (`https://api.prod.hyper.video/mcp`) using the
  * user's stored OAuth bearer token (`~/.hyper/auth.json`).
  *
- * Replaces the retired gateway WebSocket MCP tunnel so chat, canvas, docs, and
- * meeting context tools flow straight through Hyper's canonical MCP surface.
+ * Replaces the retired gateway WebSocket MCP tunnel so documents, canvases,
+ * meetings, transcripts, summaries, links, files, calendars, and workspaces
+ * tools flow straight through Hyper's canonical MCP surface.
  */
 import { normalizeOrigin } from "./auth.js";
 const REQUESTED_MCP_PROTOCOL_VERSION = "2025-06-18";
@@ -54,6 +55,7 @@ export class HyperLiteMcpClient {
     fetchImpl;
     sessionId = null;
     protocolVersion = null;
+    sessionEpoch = 0;
     nextId = 1;
     initialized = false;
     initPromise = null;
@@ -70,12 +72,14 @@ export class HyperLiteMcpClient {
         return this.url;
     }
     resetSessionState() {
+        this.sessionEpoch += 1;
         this.initialized = false;
         this.sessionId = null;
         this.protocolVersion = null;
         this.cachedTools = null;
     }
     async postRpc(body, expectResponse) {
+        const reqEpoch = this.sessionEpoch;
         const headers = {
             authorization: `Bearer ${this.accessToken}`,
             "content-type": "application/json",
@@ -93,7 +97,7 @@ export class HyperLiteMcpClient {
             body: JSON.stringify(body),
         });
         const sid = res.headers.get("mcp-session-id");
-        if (sid) {
+        if (sid && this.sessionEpoch === reqEpoch) {
             this.sessionId = sid;
         }
         if (!res.ok) {
@@ -142,6 +146,7 @@ export class HyperLiteMcpClient {
         if (this.initPromise) {
             return await this.initPromise;
         }
+        const initEpoch = this.sessionEpoch;
         const run = (async () => {
             const initMsg = await this.postRpc({
                 jsonrpc: "2.0",
@@ -156,6 +161,9 @@ export class HyperLiteMcpClient {
                     },
                 },
             }, true);
+            if (this.sessionEpoch !== initEpoch) {
+                throw new Error("Hyper MCP session was closed during initialization.");
+            }
             const initResult = initMsg?.result;
             this.protocolVersion =
                 typeof initResult?.protocolVersion === "string" && initResult.protocolVersion.trim()
@@ -166,6 +174,9 @@ export class HyperLiteMcpClient {
                 method: "notifications/initialized",
                 params: {},
             }, false);
+            if (this.sessionEpoch !== initEpoch) {
+                throw new Error("Hyper MCP session was closed during initialization.");
+            }
             this.initialized = true;
         })();
         this.initPromise = run;
@@ -173,7 +184,9 @@ export class HyperLiteMcpClient {
             await run;
         }
         catch (err) {
-            this.resetSessionState();
+            if (this.sessionEpoch === initEpoch) {
+                this.resetSessionState();
+            }
             throw err;
         }
         finally {
@@ -186,13 +199,13 @@ export class HyperLiteMcpClient {
         if (!this.initialized) {
             await this.initialize();
         }
-        const activeSessionId = this.sessionId;
+        const activeEpoch = this.sessionEpoch;
         try {
             return await operation();
         }
         catch (err) {
             if (err instanceof McpHttpError && err.status === 404) {
-                if (this.sessionId === activeSessionId) {
+                if (this.sessionEpoch === activeEpoch) {
                     this.resetSessionState();
                 }
                 await this.initialize();
@@ -209,6 +222,7 @@ export class HyperLiteMcpClient {
             if (!options?.refresh && this.cachedTools !== null) {
                 return this.cachedTools;
             }
+            const reqEpoch = this.sessionEpoch;
             const msg = await this.postRpc({
                 jsonrpc: "2.0",
                 id: this.nextId++,
@@ -216,8 +230,11 @@ export class HyperLiteMcpClient {
                 params: {},
             }, true);
             const result = msg?.result;
-            this.cachedTools = Array.isArray(result?.tools) ? result.tools : [];
-            return this.cachedTools;
+            const tools = Array.isArray(result?.tools) ? result.tools : [];
+            if (this.sessionEpoch === reqEpoch) {
+                this.cachedTools = tools;
+            }
+            return tools;
         });
     }
     async callTool(name, args = {}) {

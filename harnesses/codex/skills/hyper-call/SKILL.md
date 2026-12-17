@@ -10,6 +10,6 @@ description: Connect this OpenAI Codex session to a live Hyper video call via hy
 3. Call `hyper_call_join({})` with no arguments to join your active Hyper call as an attested Agent tile (or pass `meeting_code` when in multiple calls).
 4. Incoming spoken requests are queued onto your active Codex thread with a `turn_id`.
 5. Optionally report milestones with `hyper_call_report_tool({ turn_id, step })` so the Hyper agent tile task list stays current.
-6. Use canonical Hyper MCP tools (`hyper_call_tool` or proxied tools) for meeting chat, open canvas, or docs only when asked or useful.
+6. Use canonical Hyper MCP tools (`hyper_call_tool` or proxied tools) for documents, canvases, meetings, transcripts, summaries, links, files, calendars, and workspaces only when asked or useful.
 7. Always finish each spoken request by calling `hyper_call_reply({ turn_id, answer, tile_summary })` with a concise, conversational plain-text spoken answer.
 8. Call `hyper_call_leave({})` when finished.

@@ -7,8 +7,9 @@
  *  - Spawns `hyper-headless-cli join --stdio-bridge` for attested `Agent`
  *    workload admission, canonical transcription wake-word, local duplex voice,
  *    and Hyper Core bidirectional tile signaling (`agent` / `agent-control`).
- *  - Opens `HyperLiteMcpClient` against `${apiUrl}/mcp` so meeting tools (chat,
- *    canvas, docs, meeting context) execute through Hyper's canonical MCP API.
+ *  - Opens `HyperLiteMcpClient` against `${apiUrl}/mcp` so canonical Hyper tools
+ *    (documents, canvases, meetings, transcripts, summaries, links, files,
+ *    calendars, workspaces) execute through Hyper's canonical MCP API.
  *  - Delivers incoming `task_received` events to the harness's `onPrompt`
  *    handler and forwards live progress (`task_progress`), spoken answers
  *    (`task_reply`), and failures (`task_failed`) back to the tile & voice model.
@@ -100,6 +101,10 @@ export interface HyperCallSessionOptions {
   readonly serializePrompts?: boolean;
   /** Called once `hyper-headless-cli` emits `ready` and MCP tools are discovered. */
   readonly onReady?: (info: HyperCallSessionReadyInfo) => void | Promise<void>;
+  /** Called if the underlying `hyper-headless-cli` process closes (including during `connect()`). */
+  readonly onClose?: (code: number, reason: string) => void;
+  /** Optional AbortSignal to cancel an in-flight `connect()` attempt. */
+  readonly signal?: AbortSignal;
   /** Handles each incoming spoken/voice-delegated task from the call. */
   readonly onPrompt: (turn: PromptTurnContext) => Promise<HarnessTurnResult | string | void>;
   /** Ready handshake timeout in milliseconds (default 30s). */
@@ -116,6 +121,7 @@ export class HyperCallSession extends EventEmitter {
   private readonly options: HyperCallSessionOptions;
   private readonly activeTurns = new Map<string, AbortController>();
   private promptQueue: Promise<void> = Promise.resolve();
+  private pendingTasks: TaskReceivedBridgeEvent[] = [];
 
   private _phase: SessionPhase = "connecting";
   private _readyInfo: HyperCallSessionReadyInfo | null = null;
@@ -146,13 +152,14 @@ export class HyperCallSession extends EventEmitter {
     });
 
     proc.on("task_received", (ev: TaskReceivedBridgeEvent) => {
-      if (this.options.serializePrompts) {
-        this.promptQueue = this.promptQueue
-          .then(() => this.handleTask(ev))
-          .catch(() => undefined);
-      } else {
-        void this.handleTask(ev);
+      if (this._phase === "closed") {
+        return;
       }
+      if (this._phase === "connecting") {
+        this.pendingTasks.push(ev);
+        return;
+      }
+      this.dispatchTask(ev);
     });
 
     proc.on("error", (err: Error) => {
@@ -170,16 +177,26 @@ export class HyperCallSession extends EventEmitter {
 
     proc.on("close", (code: number, reason: string) => {
       this._phase = "closed";
+      this.pendingTasks = [];
       for (const [, controller] of this.activeTurns) {
         controller.abort(new Error(`Hyper call ended: ${reason}`));
       }
       this.activeTurns.clear();
       this.mcp?.close();
       this.emit("close", code, reason);
+      try {
+        this.options.onClose?.(code, reason);
+      } catch {
+        // Best-effort close callback.
+      }
     });
   }
 
   static async connect(options: HyperCallSessionOptions): Promise<HyperCallSession> {
+    if (options.signal?.aborted) {
+      throw new Error("Hyper call connect was aborted.");
+    }
+
     const rawApiUrl = options.apiUrl?.trim() || undefined;
     const validatedApiUrl = rawApiUrl ? normalizeOrigin(rawApiUrl) : undefined;
     const rawMcpUrl = options.mcpUrl?.trim() || undefined;
@@ -239,90 +256,151 @@ export class HyperCallSession extends EventEmitter {
     const proc = HyperHeadlessProcess.spawn(cliOpts);
     const session = new HyperCallSession(proc, mcpClient, options);
 
-    const readyEvent = await new Promise<ReadyBridgeEvent>((resolve, reject) => {
-      const timeoutMs = options.readyTimeoutMs ?? 30_000;
-      const timer = setTimeout(() => {
-        cleanup();
-        void proc.leave();
-        reject(new Error(`Timed out waiting for hyper-headless-cli to join call (${timeoutMs}ms)`));
-      }, timeoutMs);
-      timer.unref?.();
-
-      const onReady = (ev: ReadyBridgeEvent) => {
-        cleanup();
-        resolve(ev);
-      };
-      const onError = (err: Error) => {
-        cleanup();
-        reject(err);
-      };
-      const onClose = (_code: number, reason: string) => {
-        cleanup();
-        reject(
-          new Error(
-            `hyper-headless-cli exited before joining call (${reason || proc.lastStderr || "unknown"})`,
-          ),
-        );
-      };
-      const cleanup = () => {
-        clearTimeout(timer);
-        proc.off("ready", onReady);
-        proc.off("error", onError);
-        proc.off("close", onClose);
-      };
-
-      proc.once("ready", onReady);
-      proc.once("error", onError);
-      proc.once("close", onClose);
-    });
-
-    let tools: readonly McpToolDefinition[] = [];
-    if (mcpClient) {
-      try {
-        tools = await mcpClient.listTools();
-      } catch (err) {
-        session.log(
-          `Canonical Hyper MCP init skipped: ${err instanceof Error ? err.message : String(err)}`,
-        );
-      }
-    }
-
-    if (session._phase === "closed") {
-      mcpClient?.close();
-      throw new Error(
-        `hyper-headless-cli exited before session became ready (${proc.lastStderr || "closed"})`,
-      );
-    }
-
-    const info: HyperCallSessionReadyInfo = {
-      sessionId: readyEvent.session_id,
-      meetingCode: readyEvent.meeting_code,
-      meetingName: readyEvent.meeting_name,
-      participantId: readyEvent.participant_id,
-      ownerUserPublicId: readyEvent.owner_user_public_id,
-      voiceEnabled: readyEvent.voice_enabled,
-      wakeWordAvailable: readyEvent.wake_word_available,
-      mcpUrl: mcpClient?.mcpUrl ?? null,
-      tools,
+    const connectAbortError = () => new Error("Hyper call connect was aborted.");
+    let abortConnectReject: ((err: Error) => void) | null = null;
+    const onConnectAbort = () => {
+      void session.disconnect();
+      abortConnectReject?.(connectAbortError());
     };
-
-    session._readyInfo = info;
-    if (!session.receivedStateEvent) {
-      session._wakeWordAvailable = readyEvent.wake_word_available;
-      session._listenMode = readyEvent.wake_word_available ? "wakeWord" : "manual";
-    }
-    if (session._phase === "connecting") {
-      session._phase = "ready";
-    }
+    options.signal?.addEventListener("abort", onConnectAbort, { once: true });
 
     try {
+      const readyEvent = await new Promise<ReadyBridgeEvent>((resolve, reject) => {
+        if (options.signal?.aborted) {
+          reject(connectAbortError());
+          return;
+        }
+        const timeoutMs = options.readyTimeoutMs ?? 30_000;
+        const timer = setTimeout(() => {
+          cleanup();
+          reject(
+            new Error(`Timed out waiting for hyper-headless-cli to join call (${timeoutMs}ms)`),
+          );
+        }, timeoutMs);
+        timer.unref?.();
+
+        const onReady = (ev: ReadyBridgeEvent) => {
+          cleanup();
+          resolve(ev);
+        };
+        const onError = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const onClose = (_code: number, reason: string) => {
+          cleanup();
+          reject(
+            new Error(
+              `hyper-headless-cli exited before joining call (${reason || proc.lastStderr || "unknown"})`,
+            ),
+          );
+        };
+        const onAbortReject = (err: Error) => {
+          cleanup();
+          reject(err);
+        };
+        const cleanup = () => {
+          clearTimeout(timer);
+          if (abortConnectReject === onAbortReject) {
+            abortConnectReject = null;
+          }
+          proc.off("ready", onReady);
+          proc.off("error", onError);
+          proc.off("close", onClose);
+        };
+
+        abortConnectReject = onAbortReject;
+        proc.once("ready", onReady);
+        proc.once("error", onError);
+        proc.once("close", onClose);
+      });
+
+      let tools: readonly McpToolDefinition[] = [];
+      if (mcpClient) {
+        try {
+          if (options.signal) {
+            tools = await new Promise<readonly McpToolDefinition[]>((resolve, reject) => {
+              if (options.signal!.aborted) {
+                reject(connectAbortError());
+                return;
+              }
+              abortConnectReject = reject;
+              mcpClient.listTools().then(
+                (result) => {
+                  if (abortConnectReject === reject) {
+                    abortConnectReject = null;
+                  }
+                  resolve(result);
+                },
+                (err) => {
+                  if (abortConnectReject === reject) {
+                    abortConnectReject = null;
+                  }
+                  reject(err);
+                },
+              );
+            });
+          } else {
+            tools = await mcpClient.listTools();
+          }
+        } catch (err) {
+          if (options.signal?.aborted) {
+            throw connectAbortError();
+          }
+          session.log(
+            `Canonical Hyper MCP init skipped: ${err instanceof Error ? err.message : String(err)}`,
+          );
+        }
+      }
+
+      if (options.signal?.aborted) {
+        throw connectAbortError();
+      }
+      if (session.isClosed()) {
+        throw new Error(
+          `hyper-headless-cli exited before session became ready (${proc.lastStderr || "closed"})`,
+        );
+      }
+
+      const info: HyperCallSessionReadyInfo = {
+        sessionId: readyEvent.session_id,
+        meetingCode: readyEvent.meeting_code,
+        meetingName: readyEvent.meeting_name,
+        participantId: readyEvent.participant_id,
+        ownerUserPublicId: readyEvent.owner_user_public_id,
+        voiceEnabled: readyEvent.voice_enabled,
+        wakeWordAvailable: readyEvent.wake_word_available,
+        mcpUrl: mcpClient?.mcpUrl ?? null,
+        tools,
+      };
+
+      session._readyInfo = info;
+      if (!session.receivedStateEvent) {
+        session._wakeWordAvailable = readyEvent.wake_word_available;
+        session._listenMode = readyEvent.wake_word_available ? "wakeWord" : "manual";
+      }
+
       await options.onReady?.(info);
+
+      if (options.signal?.aborted) {
+        throw connectAbortError();
+      }
+      if (session.isClosed()) {
+        throw new Error(
+          `hyper-headless-cli exited while finalizing session (${proc.lastStderr || "closed"})`,
+        );
+      }
+
+      session._phase = "ready";
+      session.drainPendingTasks();
+      return session;
     } catch (err) {
       await session.disconnect();
       throw err;
+    } finally {
+      abortConnectReject = null;
+      options.signal?.removeEventListener("abort", onConnectAbort);
     }
-
-    return session;
   }
 
   get phase(): SessionPhase {
@@ -369,7 +447,7 @@ export class HyperCallSession extends EventEmitter {
     return await this.mcp.listTools({ refresh });
   }
 
-  /** Invokes a tool on `hyper-lite`'s canonical `/mcp` server (chat, canvas, docs, etc.). */
+  /** Invokes a tool on `hyper-lite`'s canonical `/mcp` server (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces). */
   async callMeetingTool(
     name: string,
     args: Record<string, unknown> = {},
@@ -385,12 +463,42 @@ export class HyperCallSession extends EventEmitter {
   /** Gracefully leaves the call and shuts down `hyper-headless-cli`. */
   disconnect(): Promise<void> {
     this._phase = "closed";
+    this.pendingTasks = [];
     for (const [, controller] of this.activeTurns) {
       controller.abort(new Error("Disconnected by user"));
     }
     this.activeTurns.clear();
     this.mcp?.close();
     return this.proc.leave();
+  }
+
+  private isClosed(): boolean {
+    return this._phase === "closed";
+  }
+
+  private dispatchTask(ev: TaskReceivedBridgeEvent): void {
+    if (this._phase === "closed") {
+      return;
+    }
+    if (this.options.serializePrompts) {
+      this.promptQueue = this.promptQueue
+        .then(() => this.handleTask(ev))
+        .catch(() => undefined);
+    } else {
+      void this.handleTask(ev);
+    }
+  }
+
+  private drainPendingTasks(): void {
+    if (this._phase === "closed" || this.pendingTasks.length === 0) {
+      this.pendingTasks = [];
+      return;
+    }
+    const queued = this.pendingTasks;
+    this.pendingTasks = [];
+    for (const ev of queued) {
+      this.dispatchTask(ev);
+    }
   }
 
   private log(line: string): void {
@@ -402,7 +510,7 @@ export class HyperCallSession extends EventEmitter {
     const lines = [
       `You are connected to the live Hyper video call "${meetingName}" (session ${this._readyInfo?.sessionId ?? "active"}).`,
       "Keep spoken replies concise, direct, and conversational (1–3 sentences unless asked for detail).",
-      "Only write to meeting chat when explicitly asked or when sharing links/code/structured output.",
+      "Use canonical Hyper MCP tools (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces) only when requested or needed to look up or share structured context.",
     ];
     if (this._readyInfo && !this._readyInfo.wakeWordAvailable) {
       lines.push(

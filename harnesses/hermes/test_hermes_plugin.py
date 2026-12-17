@@ -559,6 +559,521 @@ class TestHermesHyperPlugin(unittest.IsolatedAsyncioTestCase):
                 os.environ.pop("HERMES_TEST_CMD_LOG", None)
                 os.environ.pop("HERMES_TEST_TRIGGER", None)
 
+    async def test_oversized_stdout_and_stderr_lines_skipped_without_corrupting_next_event(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_path = os.path.join(tmp, "oversized_cli.py")
+            cmd_log = os.path.join(tmp, "cmds.jsonl")
+            with open(cli_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os, sys\n"
+                    "log_path = os.environ['HERMES_OVERSIZED_LOG']\n"
+                    "sys.stdout.write(json.dumps({\n"
+                    "  'type': 'ready', 'session_id': 's-over', 'meeting_code': 'ov-code',\n"
+                    "  'meeting_name': 'Oversized', 'participant_id': 'p1',\n"
+                    "  'owner_user_public_id': 'u1', 'voice_enabled': False, 'wake_word_available': True\n"
+                    "}) + '\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "# Emit an oversized stderr line followed immediately by a valid stderr line.\n"
+                    "sys.stderr.write(('E' * 25000) + '\\n')\n"
+                    "sys.stderr.write('after-oversized-stderr\\n')\n"
+                    "sys.stderr.flush()\n"
+                    "# Emit an oversized stdout line (> 10x limit) followed immediately by a valid task_received.\n"
+                    "sys.stdout.write(json.dumps({'type': 'noise', 'blob': 'A' * 25000}) + '\\n')\n"
+                    "sys.stdout.write(json.dumps({\n"
+                    "  'type': 'task_received', 'task_id': 'task-after-huge', 'speaker_id': 'p1',\n"
+                    "  'speaker': 'Robin', 'request': 'Still intact?', 'recent_transcript': ''\n"
+                    "}) + '\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "for line in sys.stdin:\n"
+                    "  line = line.strip()\n"
+                    "  if not line:\n"
+                    "    continue\n"
+                    "  cmd = json.loads(line)\n"
+                    "  with open(log_path, 'a', encoding='utf-8') as out:\n"
+                    "    out.write(json.dumps(cmd) + '\\n')\n"
+                    "  if cmd.get('type') == 'leave':\n"
+                    "    break\n"
+                )
+
+            os.environ["HERMES_OVERSIZED_LOG"] = cmd_log
+            received: List[str] = []
+
+            async def _on_prompt(turn: Any) -> str:
+                received.append(f"{turn.task_id}:{turn.prompt}")
+                return "intact-reply"
+
+            try:
+                bridge = await HyperCallBridge.connect(
+                    _on_prompt,
+                    cli_command=[sys.executable, cli_path],
+                    auth_path=os.path.join(tmp, "missing-auth.json"),
+                    ready_timeout=5.0,
+                    stream_limit=1024,
+                )
+                cmds: List[Dict[str, Any]] = []
+                for _ in range(100):
+                    if os.path.exists(cmd_log):
+                        with open(cmd_log, "r", encoding="utf-8") as fh:
+                            cmds = [json.loads(line) for line in fh if line.strip()]
+                        if any(c.get("type") == "task_reply" for c in cmds):
+                            break
+                    await asyncio.sleep(0.03)
+
+                self.assertEqual(received, ["task-after-huge:Still intact?"])
+                reply = next((c for c in cmds if c.get("type") == "task_reply"), None)
+                self.assertIsNotNone(reply)
+                self.assertEqual(reply["spoken_summary"], "intact-reply")  # type: ignore[index]
+                self.assertIn("after-oversized-stderr", bridge.last_stderr)
+                await bridge.disconnect()
+            finally:
+                os.environ.pop("HERMES_OVERSIZED_LOG", None)
+
+    async def test_cached_invalid_client_reregister_empty_fields_and_safe_dir_chmod(self) -> None:
+        state: Dict[str, Any] = {
+            "register_calls": 0,
+            "seen_client_ids": [],
+            "device_empty": False,
+            "token_empty": False,
+        }
+
+        class _AuthHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def _send(self, code: int, body: Dict[str, Any]) -> None:
+                raw = json.dumps(body).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                base = f"http://127.0.0.1:{self.server.server_port}"  # type: ignore[attr-defined]
+                if self.path == "/.well-known/oauth-protected-resource/mcp":
+                    self._send(200, {"authorization_servers": [base], "resource": f"{base}/mcp"})
+                else:
+                    self._send(404, {})
+
+            def do_POST(self) -> None:
+                import urllib.parse
+
+                length = int(self.headers.get("Content-Length") or "0")
+                raw_body = self.rfile.read(length).decode("utf-8")
+                base = f"http://127.0.0.1:{self.server.server_port}"  # type: ignore[attr-defined]
+                if self.path == "/v1/auth/mcp/register":
+                    state["register_calls"] += 1
+                    self._send(201, {"client_id": f"py_fresh_{state['register_calls']}"})
+                elif self.path == "/v1/auth/mcp/device/code":
+                    form = urllib.parse.parse_qs(raw_body)
+                    cid = (form.get("client_id") or [""])[0]
+                    state["seen_client_ids"].append(cid)
+                    if cid == "stale_py_client":
+                        self._send(400, {"error": "invalid_client", "error_description": "Unknown client"})
+                        return
+                    if state["device_empty"]:
+                        self._send(200, {"device_code": "", "user_code": "  ", "verification_uri": ""})
+                        return
+                    self._send(
+                        200,
+                        {
+                            "device_code": "py_dev_retry",
+                            "user_code": "PYRT-1234",
+                            "verification_uri": f"{base}/oauth/mcp/device",
+                            "interval": 1,
+                            "expires_in": 60,
+                        },
+                    )
+                elif self.path == "/v1/auth/mcp/token":
+                    if state["token_empty"]:
+                        self._send(200, {"access_token": "   ", "expires_in": 3600})
+                    else:
+                        self._send(200, {"access_token": "py_valid_tok", "expires_in": 3600})
+                else:
+                    self._send(404, {})
+
+        srv = HTTPServer(("127.0.0.1", 0), _AuthHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+        try:
+            with tempfile.TemporaryDirectory() as shared_dir:
+                os.chmod(shared_dir, 0o755)
+                shared_auth = os.path.join(shared_dir, "auth.json")
+                hyper_auth = os.path.join(shared_dir, ".hyper", "auth.json")
+
+                save_stored_auth(
+                    {
+                        "apiUrl": base,
+                        "authUrl": base,
+                        "clientId": "stale_py_client",
+                        "accessToken": "old_tok",
+                        "expiresAtMs": int((time.time() - 10) * 1000),
+                    },
+                    auth_path=shared_auth,
+                )
+                # Shared existing temp dir must NOT be chmod'd to 0700!
+                self.assertEqual(os.stat(shared_dir).st_mode & 0o777, 0o755)
+                self.assertEqual(os.stat(shared_auth).st_mode & 0o777, 0o600)
+
+                # Hyper-owned `.hyper` dir IS tightened to 0700 while shared_dir stays 0755.
+                save_stored_auth(
+                    {
+                        "apiUrl": base,
+                        "authUrl": base,
+                        "clientId": "stale_py_client",
+                        "accessToken": "old_tok",
+                        "expiresAtMs": int((time.time() - 10) * 1000),
+                    },
+                    auth_path=hyper_auth,
+                )
+                self.assertEqual(os.stat(os.path.join(shared_dir, ".hyper")).st_mode & 0o777, 0o700)
+                self.assertEqual(os.stat(shared_dir).st_mode & 0o777, 0o755)
+
+                # Reused cached client fails with invalid_client -> re-registers once and succeeds.
+                start = await start_device_login(api_url=base, auth_path=shared_auth)
+                self.assertEqual(state["register_calls"], 1)
+                self.assertEqual(state["seen_client_ids"], ["stale_py_client", "py_fresh_1"])
+                self.assertEqual(start["clientId"], "py_fresh_1")
+
+                # Empty access_token on 200 OK rejected.
+                state["token_empty"] = True
+                with self.assertRaises(RuntimeError):
+                    await poll_device_login(start, auth_path=shared_auth)
+
+                # Incomplete device_code response rejected.
+                state["device_empty"] = True
+                with self.assertRaises(RuntimeError):
+                    await start_device_login(api_url=base, auth_path=shared_auth)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    async def test_stateless_mcp_concurrent_404_retry_and_close_during_initialize(self) -> None:
+        state: Dict[str, Any] = {
+            "init_calls": 0,
+            "budget_404": 2,
+            "hold_init": False,
+        }
+        init_started = threading.Event()
+        release_init = threading.Event()
+
+        class _StatelessHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = body.get("method")
+                rpc_id = body.get("id")
+
+                if method == "initialize":
+                    state["init_calls"] += 1
+                    if state["hold_init"]:
+                        state["hold_init"] = False
+                        init_started.set()
+                        release_init.wait(timeout=5.0)
+                    raw = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}},
+                        }
+                    ).encode("utf-8")
+                    # Stateless: NO Mcp-Session-Id header!
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+
+                if method == "tools/list":
+                    raw = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {"tools": [{"name": "hyper_list_documents"}]},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+                    return
+
+                if method == "tools/call":
+                    if state["budget_404"] > 0:
+                        state["budget_404"] -= 1
+                        self.send_response(404)
+                        self.end_headers()
+                        return
+                    name = (body.get("params") or {}).get("name") or ""
+                    raw = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {"content": [{"type": "text", "text": f"ok:{name}"}]},
+                        }
+                    ).encode("utf-8")
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+        from http.server import ThreadingHTTPServer
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _StatelessHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        try:
+            client = HyperLiteMcpClient(f"http://127.0.0.1:{srv.server_port}/mcp", "tok_py")
+            await client.list_tools(refresh=True)
+            self.assertEqual(state["init_calls"], 1)
+
+            r1, r2 = await asyncio.gather(
+                client.call_tool("tool_a", {}),
+                client.call_tool("tool_b", {}),
+            )
+            self.assertEqual(state["init_calls"], 2)
+            self.assertEqual(r1["content"][0]["text"], "ok:tool_a")
+            self.assertEqual(r2["content"][0]["text"], "ok:tool_b")
+
+            # close() during in-flight initialize() must reject instead of resurrecting state.
+            client.close()
+            state["hold_init"] = True
+            init_task = asyncio.create_task(client.list_tools(refresh=True))
+            await asyncio.to_thread(init_started.wait, 2.0)
+            client.close()
+            release_init.set()
+            with self.assertRaises(RuntimeError):
+                await init_task
+
+            tools = await client.list_tools(refresh=True)
+            self.assertEqual(tools[0]["name"], "hyper_list_documents")
+            self.assertEqual(state["init_calls"], 4)
+        finally:
+            release_init.set()
+            srv.shutdown()
+            srv.server_close()
+
+    async def test_buffered_task_during_mcp_discovery_and_cancelled_error_cleanup(self) -> None:
+        from http.server import ThreadingHTTPServer
+
+        mcp_delay = {"seconds": 0.15}
+
+        class _SlowMcpHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                method = body.get("method")
+                rpc_id = body.get("id")
+                if method == "notifications/initialized":
+                    self.send_response(202)
+                    self.end_headers()
+                    return
+                if method == "tools/list":
+                    time.sleep(mcp_delay["seconds"])
+                    raw = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {"tools": [{"name": "hyper_list_documents"}]},
+                        }
+                    ).encode("utf-8")
+                else:
+                    raw = json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": rpc_id,
+                            "result": {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}}},
+                        }
+                    ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowMcpHandler)
+        thread = threading.Thread(target=srv.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{srv.server_port}"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            early_cli = os.path.join(tmp, "early_task_cli.py")
+            cmd_log = os.path.join(tmp, "cmds.jsonl")
+            pid_file = os.path.join(tmp, "cli.pid")
+            with open(early_cli, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os, sys\n"
+                    "with open(os.environ['HERMES_EARLY_PID'], 'w', encoding='utf-8') as pf:\n"
+                    "  pf.write(str(os.getpid()))\n"
+                    "sys.stdout.write(json.dumps({\n"
+                    "  'type': 'ready', 'session_id': 's-buf', 'meeting_code': 'buf-code',\n"
+                    "  'meeting_name': 'Buffered', 'participant_id': 'p1',\n"
+                    "  'owner_user_public_id': 'u1', 'voice_enabled': False, 'wake_word_available': True\n"
+                    "}) + '\\n')\n"
+                    "sys.stdout.write(json.dumps({\n"
+                    "  'type': 'task_received', 'task_id': 'task-early-1', 'speaker_id': 'p1',\n"
+                    "  'speaker': 'Robin', 'request': 'Early task', 'recent_transcript': ''\n"
+                    "}) + '\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "for line in sys.stdin:\n"
+                    "  line = line.strip()\n"
+                    "  if not line:\n"
+                    "    continue\n"
+                    "  cmd = json.loads(line)\n"
+                    "  with open(os.environ['HERMES_EARLY_LOG'], 'a', encoding='utf-8') as lf:\n"
+                    "    lf.write(json.dumps(cmd) + '\\n')\n"
+                    "  if cmd.get('type') == 'leave':\n"
+                    "    break\n"
+                )
+
+            os.environ["HERMES_EARLY_LOG"] = cmd_log
+            os.environ["HERMES_EARLY_PID"] = pid_file
+            try:
+                # 1) HyperPlatformAdapter buffers early task until MCP discovery completes AND self._bridge is set.
+                saw_bridge_attached: List[bool] = []
+                adapter = hermes_plugin.HyperPlatformAdapter(cli_command=[sys.executable, early_cli])
+
+                async def _handle(ev: Dict[str, Any]) -> str:
+                    saw_bridge_attached.append(adapter._bridge is not None)
+                    return f"handled:{ev['task_id']}"
+
+                adapter.set_message_handler(_handle)
+                await adapter.connect(
+                    api_url=base,
+                    access_token="tok_buf",
+                    auth_path=os.path.join(tmp, "missing-auth.json"),
+                )
+                cmds: List[Dict[str, Any]] = []
+                for _ in range(100):
+                    if os.path.exists(cmd_log):
+                        with open(cmd_log, "r", encoding="utf-8") as fh:
+                            cmds = [json.loads(line) for line in fh if line.strip()]
+                        if any(c.get("type") == "task_reply" for c in cmds):
+                            break
+                    await asyncio.sleep(0.03)
+                self.assertEqual(saw_bridge_attached, [True])
+                self.assertTrue(any(c.get("type") == "task_reply" for c in cmds))
+                await adapter.shutdown()
+
+                # 2) Cancelling HyperCallBridge.connect() during mcp.list_tools() cleans up subprocess & never runs on_prompt.
+                mcp_delay["seconds"] = 1.0
+                prompt_calls = 0
+
+                async def _should_not_run(_turn: Any) -> str:
+                    nonlocal prompt_calls
+                    prompt_calls += 1
+                    return "nope"
+
+                connect_task = asyncio.create_task(
+                    HyperCallBridge.connect(
+                        _should_not_run,
+                        cli_command=[sys.executable, early_cli],
+                        api_url=base,
+                        access_token="tok_cancel",
+                        auth_path=os.path.join(tmp, "missing-auth.json"),
+                    )
+                )
+                await asyncio.sleep(0.1)
+                connect_task.cancel()
+                with self.assertRaises(asyncio.CancelledError):
+                    await connect_task
+                self.assertEqual(prompt_calls, 0)
+
+                # Verify the cancelled child subprocess was actually terminated and reaped.
+                if os.path.exists(pid_file):
+                    with open(pid_file, "r", encoding="utf-8") as pf:
+                        cancelled_pid = int(pf.read().strip())
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(cancelled_pid, 0)
+
+                # 3) Shutdown while adapter.login() is awaiting start_device_login must bail out
+                #    without spawning an orphaned background poller task.
+                login_gate_started = threading.Event()
+                login_gate_release = threading.Event()
+                token_polls = {"count": 0}
+
+                class _SlowLoginHandler(BaseHTTPRequestHandler):
+                    def log_message(self, _fmt: str, *_args: Any) -> None:
+                        return
+
+                    def _send(self, code: int, payload: Dict[str, Any]) -> None:
+                        raw = json.dumps(payload).encode("utf-8")
+                        self.send_response(code)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Content-Length", str(len(raw)))
+                        self.end_headers()
+                        self.wfile.write(raw)
+
+                    def do_POST(self) -> None:
+                        length = int(self.headers.get("Content-Length") or "0")
+                        _ = self.rfile.read(length)
+                        base_url = f"http://127.0.0.1:{self.server.server_port}"  # type: ignore[attr-defined]
+                        if self.path == "/v1/auth/mcp/register":
+                            self._send(201, {"client_id": "py_guard_cid"})
+                        elif self.path == "/v1/auth/mcp/device/code":
+                            login_gate_started.set()
+                            login_gate_release.wait(timeout=5.0)
+                            self._send(
+                                200,
+                                {
+                                    "device_code": "py_guard_dev",
+                                    "user_code": "PYGD-1111",
+                                    "verification_uri": f"{base_url}/oauth/mcp/device",
+                                    "interval": 1,
+                                    "expires_in": 60,
+                                },
+                            )
+                        elif self.path == "/v1/auth/mcp/token":
+                            token_polls["count"] += 1
+                            self._send(400, {"error": "authorization_pending"})
+                        else:
+                            self._send(404, {})
+
+                login_srv = ThreadingHTTPServer(("127.0.0.1", 0), _SlowLoginHandler)
+                login_thread = threading.Thread(target=login_srv.serve_forever, daemon=True)
+                login_thread.start()
+                login_base = f"http://127.0.0.1:{login_srv.server_port}"
+                try:
+                    login_adapter = hermes_plugin.HyperPlatformAdapter()
+                    login_task = asyncio.create_task(
+                        login_adapter.login(
+                            api_url=login_base,
+                            auth_url=login_base,
+                            auth_path=os.path.join(tmp, "login-guard-auth.json"),
+                        )
+                    )
+                    await asyncio.to_thread(login_gate_started.wait, 2.0)
+                    await login_adapter.shutdown()
+                    login_gate_release.set()
+                    with self.assertRaises(RuntimeError):
+                        await login_task
+                    self.assertIsNone(login_adapter._login_task)
+                    self.assertEqual(token_polls["count"], 0)
+                finally:
+                    login_gate_release.set()
+                    login_srv.shutdown()
+                    login_srv.server_close()
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                os.environ.pop("HERMES_EARLY_LOG", None)
+                os.environ.pop("HERMES_EARLY_PID", None)
+
 
 if __name__ == "__main__":
     unittest.main()

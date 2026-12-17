@@ -119,10 +119,12 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
     let session: HyperCallSession | null = null;
     let latestCtx: PiExtensionContext | null = null;
     let loginAbortController: AbortController | null = null;
+    let loginGeneration = 0;
     let shutdown = false;
     let agentBusy = false;
     let joinGeneration = 0;
     let joinQueue: Promise<unknown> = Promise.resolve();
+    let connectAbortController: AbortController | null = null;
     let activeTurn: {
       readonly context: PromptTurnContext;
       readonly marker: string;
@@ -134,7 +136,17 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
     } | null = null;
     let meetingToolNames: string[] = [];
 
+    const enqueueJoinOp = <T>(fn: () => Promise<T>): Promise<T> => {
+      const run = joinQueue.then(fn, fn);
+      joinQueue = run.then(
+        () => undefined,
+        () => undefined,
+      );
+      return run;
+    };
+
     const cancelPendingLogin = () => {
+      loginGeneration += 1;
       if (loginAbortController) {
         loginAbortController.abort();
         loginAbortController = null;
@@ -174,8 +186,19 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
 
     const loginHyper = async (apiUrl: string | undefined, ctx: PiExtensionContext): Promise<string> => {
       latestCtx = ctx;
+      if (shutdown) {
+        throw new Error("Pi session is shutting down.");
+      }
       cancelPendingLogin();
+      const gen = ++loginGeneration;
       const start = await startDeviceLogin({ apiUrl });
+      if (shutdown || gen !== loginGeneration) {
+        throw new Error("Hyper login was cancelled or superseded.");
+      }
+      if (loginAbortController) {
+        loginAbortController.abort();
+        loginAbortController = null;
+      }
       const controller = new AbortController();
       loginAbortController = controller;
       ctx.ui?.notify?.(
@@ -187,6 +210,9 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
           if (loginAbortController === controller) {
             loginAbortController = null;
           }
+          if (shutdown || gen !== loginGeneration || controller.signal.aborted) {
+            return;
+          }
           latestCtx?.ui?.notify?.(
             `Signed in to ${stored.apiUrl}! Run /hyper join with no arguments.`,
             "info",
@@ -196,7 +222,7 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
           if (loginAbortController === controller) {
             loginAbortController = null;
           }
-          if (controller.signal.aborted) {
+          if (shutdown || gen !== loginGeneration || controller.signal.aborted) {
             return;
           }
           latestCtx?.ui?.notify?.(
@@ -233,122 +259,165 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
 
       updateUi("connecting");
 
+      const connectController = new AbortController();
+      connectAbortController = connectController;
+      let attachedSession: HyperCallSession | null = null;
+      let closedBeforeAttachReason: string | null = null;
+
+      const handleSessionClose = (reason: string) => {
+        if (attachedSession && session === attachedSession) {
+          session = null;
+          clearActiveTurn();
+          meetingToolNames = [];
+          updateUi("off");
+          if (!shutdown) {
+            latestCtx?.ui?.notify?.(`Disconnected from Hyper call (${reason || "ended"})`, "info");
+          }
+        }
+      };
+
       try {
-        const nextSession = await HyperCallSession.connect({
-          identity: {
-            name: "pi",
-            title: "Pi",
-            version: "0.2.0",
-          },
-          meetingCode: meetingArg.trim() || undefined,
-          cliBin: extOptions.cliBin,
-          cliCommand: extOptions.cliCommand,
-          mcpClient: extOptions.mcpClient,
-          cwd: ctx.cwd ?? process.cwd(),
-          serializePrompts: true,
-          onReady: (info) => {
-            if (shutdown || gen !== joinGeneration) return;
-            meetingToolNames = info.tools.map((t) => t.name);
-            updateUi("ready");
-            latestCtx?.ui?.notify?.(
-              `Connected to ${info.meetingName || info.meetingCode} (${meetingToolNames.length} MCP tools ready)`,
-              "info",
-            );
-          },
-          onPrompt: (turn) =>
-            new Promise<{ answer?: string; stopReason: "end_turn" | "cancelled" }>(
-              (resolve, reject) => {
-                if (turn.signal.aborted) {
-                  resolve({ stopReason: "cancelled" });
-                  return;
-                }
-                updateUi("working", `Request: ${turn.prompt.slice(0, 80)}`);
-
-                let settled = false;
-                const finish = (answer: string) => {
-                  if (settled) return;
-                  settled = true;
-                  if (activeTurn?.context === turn) {
-                    clearActiveTurn();
+        let nextSession: HyperCallSession;
+        try {
+          nextSession = await HyperCallSession.connect({
+            identity: {
+              name: "pi",
+              title: "Pi",
+              version: "0.2.0",
+            },
+            meetingCode: meetingArg.trim() || undefined,
+            cliBin: extOptions.cliBin,
+            cliCommand: extOptions.cliCommand,
+            mcpClient: extOptions.mcpClient,
+            cwd: ctx.cwd ?? process.cwd(),
+            serializePrompts: true,
+            signal: connectController.signal,
+            onReady: (info) => {
+              if (shutdown || gen !== joinGeneration) return;
+              meetingToolNames = info.tools.map((t) => t.name);
+              updateUi("ready");
+              latestCtx?.ui?.notify?.(
+                `Connected to ${info.meetingName || info.meetingCode} (${meetingToolNames.length} MCP tools ready)`,
+                "info",
+              );
+            },
+            onClose: (_code: number, reason: string) => {
+              if (attachedSession) {
+                handleSessionClose(reason);
+              } else {
+                closedBeforeAttachReason = reason;
+              }
+            },
+            onPrompt: (turn) =>
+              new Promise<{ answer?: string; stopReason: "end_turn" | "cancelled" }>(
+                (resolve, reject) => {
+                  if (turn.signal.aborted) {
+                    resolve({ stopReason: "cancelled" });
+                    return;
                   }
-                  updateUi(session && session.phase !== "closed" ? "ready" : "off");
-                  resolve(
-                    turn.signal.aborted
-                      ? { stopReason: "cancelled" }
-                      : { answer: answer || "Done.", stopReason: "end_turn" },
-                  );
-                };
+                  updateUi("working", `Request: ${turn.prompt.slice(0, 80)}`);
 
-                const fail = (err: Error) => {
-                  if (settled) return;
-                  settled = true;
-                  if (activeTurn?.context === turn) {
-                    clearActiveTurn();
-                  }
-                  updateUi(session && session.phase !== "closed" ? "ready" : "off");
-                  reject(err);
-                };
+                  const isSessionLive = () =>
+                    !shutdown &&
+                    gen === joinGeneration &&
+                    closedBeforeAttachReason === null &&
+                    (attachedSession === null ||
+                      (session === attachedSession && attachedSession.phase !== "closed"));
 
-                const timeoutMs = extOptions.turnTimeoutMs ?? 300_000;
-                const timer = setTimeout(() => {
-                  fail(new Error(`Timed out waiting for Pi response (${timeoutMs}ms)`));
-                }, timeoutMs);
-                timer.unref?.();
-
-                const marker = `[Hyper Call Task ${turn.taskId}]`;
-                const wasAlreadyBusy = agentBusy || latestCtx?.isIdle?.() === false;
-                activeTurn = {
-                  context: turn,
-                  marker,
-                  resolve: finish,
-                  reject: fail,
-                  timer,
-                  awaitingOwnRun: wasAlreadyBusy,
-                  lastAssistantText: "",
-                };
-
-                turn.signal.addEventListener(
-                  "abort",
-                  () => {
+                  let settled = false;
+                  const finish = (answer: string) => {
+                    if (settled) return;
+                    settled = true;
                     if (activeTurn?.context === turn) {
-                      try {
-                        latestCtx?.abort?.();
-                      } catch {
-                        // Best-effort abort.
-                      }
-                      finish("");
+                      clearActiveTurn();
                     }
-                  },
-                  { once: true },
-                );
+                    updateUi(isSessionLive() ? "ready" : "off");
+                    resolve(
+                      turn.signal.aborted
+                        ? { stopReason: "cancelled" }
+                        : { answer: answer || "Done.", stopReason: "end_turn" },
+                    );
+                  };
 
-                try {
-                  pi.sendUserMessage(
-                    `${marker}\n[Hyper Call Context]\n${turn.systemInstructions}\n\n[Spoken Request]\n${turn.prompt}`,
-                    { deliverAs: "steer" },
+                  const fail = (err: Error) => {
+                    if (settled) return;
+                    settled = true;
+                    if (activeTurn?.context === turn) {
+                      clearActiveTurn();
+                    }
+                    updateUi(isSessionLive() ? "ready" : "off");
+                    reject(err);
+                  };
+
+                  const timeoutMs = extOptions.turnTimeoutMs ?? 300_000;
+                  const timer = setTimeout(() => {
+                    try {
+                      latestCtx?.abort?.();
+                    } catch {
+                      // Best-effort abort on timeout.
+                    }
+                    fail(new Error(`Timed out waiting for Pi response (${timeoutMs}ms)`));
+                  }, timeoutMs);
+                  timer.unref?.();
+
+                  const marker = `[Hyper Call Task ${turn.taskId}]`;
+                  const wasAlreadyBusy = agentBusy || latestCtx?.isIdle?.() === false;
+                  activeTurn = {
+                    context: turn,
+                    marker,
+                    resolve: finish,
+                    reject: fail,
+                    timer,
+                    awaitingOwnRun: wasAlreadyBusy,
+                    lastAssistantText: "",
+                  };
+
+                  turn.signal.addEventListener(
+                    "abort",
+                    () => {
+                      if (activeTurn?.context === turn) {
+                        try {
+                          latestCtx?.abort?.();
+                        } catch {
+                          // Best-effort abort.
+                        }
+                        finish("");
+                      }
+                    },
+                    { once: true },
                   );
-                } catch (err) {
-                  fail(err instanceof Error ? err : new Error(String(err)));
-                }
-              },
-            ),
-        });
+
+                  try {
+                    pi.sendUserMessage(
+                      `${marker}\n[Hyper Call Context]\n${turn.systemInstructions}\n\n[Spoken Request]\n${turn.prompt}`,
+                      { deliverAs: "steer" },
+                    );
+                  } catch (err) {
+                    fail(err instanceof Error ? err : new Error(String(err)));
+                  }
+                },
+              ),
+          });
+        } finally {
+          if (connectAbortController === connectController) {
+            connectAbortController = null;
+          }
+        }
 
         if (shutdown || gen !== joinGeneration) {
           await nextSession.disconnect();
           throw new Error("Hyper call join was cancelled or superseded while connecting.");
         }
 
+        if (closedBeforeAttachReason !== null || nextSession.phase === "closed") {
+          await nextSession.disconnect();
+          throw new Error(
+            `hyper-headless-cli exited while finalizing session (${closedBeforeAttachReason || "closed"})`,
+          );
+        }
+
         session = nextSession;
-        nextSession.on("close", (_code: number, reason: string) => {
-          if (session === nextSession) {
-            session = null;
-            clearActiveTurn();
-            meetingToolNames = [];
-            updateUi("off");
-            latestCtx?.ui?.notify?.(`Disconnected from Hyper call (${reason || "ended"})`, "info");
-          }
-        });
+        attachedSession = nextSession;
 
         const info = nextSession.readyInfo;
         return JSON.stringify({
@@ -362,6 +431,7 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
         });
       } catch (err) {
         if (!session) {
+          meetingToolNames = [];
           updateUi("off");
         }
         throw err;
@@ -370,31 +440,27 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
 
     const joinCall = (meetingArg: string, ctx: PiExtensionContext): Promise<string> => {
       const gen = ++joinGeneration;
-      const run = joinQueue.then(
-        () => joinCallSerialized(gen, meetingArg, ctx),
-        () => joinCallSerialized(gen, meetingArg, ctx),
-      );
-      joinQueue = run.then(
-        () => undefined,
-        () => undefined,
-      );
-      return run;
+      connectAbortController?.abort();
+      return enqueueJoinOp(() => joinCallSerialized(gen, meetingArg, ctx));
     };
 
-    const leaveCall = (ctx?: PiExtensionContext): string => {
+    const leaveCall = async (ctx?: PiExtensionContext): Promise<string> => {
       if (ctx) latestCtx = ctx;
       joinGeneration += 1;
-      if (!session) {
-        return JSON.stringify({ disconnected: false, message: "Not connected to a Hyper call." });
-      }
-      const prev = session;
-      session = null;
-      meetingToolNames = [];
-      void prev.disconnect();
-      clearActiveTurn();
-      updateUi("off");
-      latestCtx?.ui?.notify?.("Left Hyper call", "info");
-      return JSON.stringify({ disconnected: true });
+      connectAbortController?.abort();
+      return await enqueueJoinOp(async () => {
+        if (!session) {
+          return JSON.stringify({ disconnected: false, message: "Not connected to a Hyper call." });
+        }
+        const prev = session;
+        session = null;
+        meetingToolNames = [];
+        await prev.disconnect();
+        clearActiveTurn();
+        updateUi("off");
+        latestCtx?.ui?.notify?.("Left Hyper call", "info");
+        return JSON.stringify({ disconnected: true });
+      });
     };
 
     pi.on("agent_start", (_event, ctx) => {
@@ -452,13 +518,18 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
       latestCtx = ctx;
       agentBusy = false;
       if (!activeTurn) return;
+      let markerIdx = -1;
+      if (Array.isArray(event.messages)) {
+        for (let i = event.messages.length - 1; i >= 0; i--) {
+          const msg = event.messages[i];
+          if (msg?.role === "user" && extractMessageText(msg).includes(activeTurn.marker)) {
+            markerIdx = i;
+            break;
+          }
+        }
+      }
       if (activeTurn.awaitingOwnRun) {
-        const steeredIntoCurrentRun =
-          Array.isArray(event.messages) &&
-          event.messages.some(
-            (m) => m.role === "user" && extractMessageText(m).includes(activeTurn!.marker),
-          );
-        if (!steeredIntoCurrentRun) {
+        if (markerIdx < 0) {
           // Ignore completion of an unrelated prior run; our queued turn runs next.
           activeTurn.awaitingOwnRun = false;
           return;
@@ -467,7 +538,8 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
       }
       let finalText = activeTurn.lastAssistantText;
       if (!finalText && Array.isArray(event.messages)) {
-        for (let i = event.messages.length - 1; i >= 0; i--) {
+        const stopAfter = markerIdx >= 0 ? markerIdx : -1;
+        for (let i = event.messages.length - 1; i > stopAfter; i--) {
           const text = extractAssistantText(event.messages[i]);
           if (text) {
             finalText = text;
@@ -480,16 +552,20 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
       turn.resolve(finalText);
     });
 
-    pi.on("session_shutdown", () => {
+    pi.on("session_shutdown", async () => {
       shutdown = true;
       joinGeneration += 1;
+      connectAbortController?.abort();
       cancelPendingLogin();
-      if (session) {
-        const prev = session;
-        session = null;
-        void prev.disconnect();
-      }
-      clearActiveTurn();
+      await enqueueJoinOp(async () => {
+        if (session) {
+          const prev = session;
+          session = null;
+          meetingToolNames = [];
+          await prev.disconnect();
+        }
+        clearActiveTurn();
+      });
     });
 
     pi.registerCommand("hyper", {
@@ -513,7 +589,7 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
           }
 
           if (sub === "leave" || sub === "disconnect") {
-            leaveCall(ctx);
+            await leaveCall(ctx);
             return;
           }
 
@@ -570,7 +646,7 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
       description: "Disconnect Pi from the current Hyper video call.",
       parameters: { type: "object", properties: {} },
       execute: async (_id, _params, _signal, _onUpdate, ctx) => ({
-        content: [{ type: "text", text: leaveCall(ctx) }],
+        content: [{ type: "text", text: await leaveCall(ctx) }],
       }),
     });
 
@@ -578,7 +654,7 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
       name: "hyper_call_tool",
       label: "Hyper Call Tool",
       description:
-        "Invoke any canonical Hyper MCP tool by name (documents, meetings, transcripts, files, links, calendars, workspaces).",
+        "Invoke any canonical Hyper MCP tool by name (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces).",
       parameters: {
         type: "object",
         properties: {

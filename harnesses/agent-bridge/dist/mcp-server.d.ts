@@ -7,7 +7,8 @@
  * Backed by `hyper-headless-cli join --stdio-bridge` (for local audio/media,
  * canonical transcription wake-word, local duplex voice, and bidirectional
  * Hyper Core agent tile signaling) + `hyper-lite`'s canonical `/mcp` server
- * (for meeting chat, canvas, docs, and context tools).
+ * (for documents, canvases, meetings, transcripts, summaries, links, files,
+ * calendars, and workspaces).
  *
  * Supports three modes:
  *  - `"claude-channel"`: Declares `capabilities.experimental["claude/channel"]`
@@ -51,13 +52,17 @@ export declare class HyperMcpServer {
     private activeWaits;
     private rl;
     private closed;
+    private closePromise;
     private joinGeneration;
     private joinQueue;
+    private connectAbortController;
+    private loginGeneration;
     private pendingLogin;
     private activeJoinCwd;
     private pinnedCodexSession;
     constructor(options: HyperMcpServerOptions);
     start(): void;
+    private enqueueJoinOp;
     private cancelPendingLogin;
     close(): Promise<void>;
     joinCall(args?: {

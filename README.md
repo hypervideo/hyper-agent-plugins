@@ -10,7 +10,7 @@ Connect your coding agent directly into a live **Hyper** video call through its 
    - `hyper-headless-cli` joins the room directly as an attested `Agent` workload tile (`POST /v1/agent/join`).
    - Wake-word listening uses Hyper's **canonical room transcription** when enabled on the call, and automatically locks to **Manual Listen** mode when transcription is off (never enabling transcription behind the user's back).
    - Live tile controls (`Listen`, `Wake word`, `Allow others`, `Dismiss`) flow bidirectionally over Hyper Core plugin messages (`agent` / `agent-control`).
-   - Meeting chat, open-canvas, and docs tools flow directly through Hyper's canonical **`/mcp`** endpoint.
+   - Canonical Hyper workspace tools (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces) flow directly through Hyper's **`/mcp`** endpoint.
 
 ---
 

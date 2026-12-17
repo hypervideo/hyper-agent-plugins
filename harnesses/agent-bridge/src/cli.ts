@@ -80,6 +80,9 @@ async function main(argv: readonly string[]): Promise<number> {
       const shutdown = () => {
         if (shuttingDown) return;
         shuttingDown = true;
+        process.stdin.off("end", shutdown);
+        process.off("SIGINT", shutdown);
+        process.off("SIGTERM", shutdown);
         void server.close().finally(resolve);
       };
       process.stdin.once("end", shutdown);

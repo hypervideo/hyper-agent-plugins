@@ -64,8 +64,15 @@ install_headless_cli() {
 
 install_plugin_tarball() {
   local url="$1"
-  local dest="$2"
+  local dest="${2%/}"
   local parent staging backup
+  while [ "${dest%/}" != "$dest" ] && [ -n "${dest%/}" ]; do
+    dest="${dest%/}"
+  done
+  if [ -z "$dest" ] || [ "$dest" = "/" ]; then
+    echo "Invalid plugin destination path: '$2'" >&2
+    exit 1
+  fi
   parent="$(dirname "$dest")"
   mkdir -p "$parent"
   staging="$(mktemp -d "${parent}/.hyper-plugin-stage.XXXXXX")"
@@ -74,7 +81,7 @@ install_plugin_tarball() {
 
   curl -fsSL "$url" | tar -xz -C "$staging"
 
-  if [ -e "$dest" ]; then
+  if [ -e "$dest" ] || [ -L "$dest" ]; then
     backup="${parent}/.hyper-plugin-old.$$.$RANDOM"
     mv "$dest" "$backup"
   fi
@@ -84,7 +91,7 @@ install_plugin_tarball() {
       rm -rf "$backup"
     fi
   else
-    if [ -n "$backup" ] && [ -e "$backup" ] && [ ! -e "$dest" ]; then
+    if [ -n "$backup" ] && { [ -e "$backup" ] || [ -L "$backup" ]; } && [ ! -e "$dest" ] && [ ! -L "$dest" ]; then
       mv "$backup" "$dest" || true
     fi
     exit 1
@@ -121,7 +128,7 @@ MSG
   opencode)
     DEST="${HYPER_OPENCODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/opencode}"
     mkdir -p "$DEST"
-    npm --prefix "$DEST" install --no-audit --no-fund "$PLUGINS_RELEASE_BASE/hypervideo-opencode-plugin.tgz"
+    npm --prefix "$DEST" install --no-audit --no-fund "@opencode-ai/plugin" "$PLUGINS_RELEASE_BASE/hypervideo-opencode-plugin.tgz"
     cat <<MSG
 Installed @hypervideo/opencode-plugin into $DEST.
 Next:

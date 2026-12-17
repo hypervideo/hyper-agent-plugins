@@ -108,11 +108,13 @@ def load_stored_auth(auth_path: Optional[str] = None) -> Optional[Dict[str, Any]
 def save_stored_auth(auth: Dict[str, Any], auth_path: Optional[str] = None) -> None:
     path = os.path.abspath(auth_path or default_auth_file_path())
     parent = os.path.dirname(path)
+    parent_existed = os.path.exists(parent)
     os.makedirs(parent, mode=0o700, exist_ok=True)
-    try:
-        os.chmod(parent, 0o700)
-    except OSError:
-        pass
+    if not parent_existed or os.path.basename(parent) in (".hyper", "hyper"):
+        try:
+            os.chmod(parent, 0o700)
+        except OSError:
+            pass
     tmp_path = os.path.join(parent, f".auth.{os.getpid()}.{uuid.uuid4().hex}.tmp")
     fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     try:
@@ -235,6 +237,25 @@ async def discover_auth_origin(api_url: str) -> str:
     return origin
 
 
+async def _register_client(resolved_auth: str) -> str:
+    status, reg = await asyncio.to_thread(
+        _http_json_sync,
+        f"{resolved_auth}/v1/auth/mcp/register",
+        method="POST",
+        headers={"Content-Type": "application/json", "Accept": "application/json"},
+        body=json.dumps(
+            {
+                "client_name": "Hyper Agent Plugin (Hermes)",
+                "redirect_uris": ["http://127.0.0.1/callback"],
+            }
+        ).encode("utf-8"),
+    )
+    client_id = _non_empty(reg.get("client_id"))
+    if status >= 400 or not client_id:
+        raise RuntimeError(f"OAuth client registration failed ({status}): {reg}")
+    return client_id
+
+
 async def start_device_login(
     *,
     api_url: Optional[str] = None,
@@ -252,57 +273,61 @@ async def start_device_login(
     )
 
     existing = load_stored_auth(auth_path)
-    if existing and existing.get("authUrl") == resolved_auth and existing.get("clientId"):
-        client_id = existing["clientId"]
-    else:
-        status, reg = await asyncio.to_thread(
-            _http_json_sync,
-            f"{resolved_auth}/v1/auth/mcp/register",
-            method="POST",
-            headers={"Content-Type": "application/json", "Accept": "application/json"},
-            body=json.dumps(
-                {
-                    "client_name": "Hyper Agent Plugin (Hermes)",
-                    "redirect_uris": ["http://127.0.0.1/callback"],
-                }
-            ).encode("utf-8"),
-        )
-        if status >= 400 or not isinstance(reg.get("client_id"), str):
-            raise RuntimeError(f"OAuth client registration failed ({status}): {reg}")
-        client_id = reg["client_id"]
-
-    form = urllib.parse.urlencode(
-        {
-            "client_id": client_id,
-            "resource": f"{resolved_api}/mcp",
-            "scope": AGENT_OAUTH_SCOPES,
-        }
-    ).encode("utf-8")
-    status, data = await asyncio.to_thread(
-        _http_json_sync,
-        f"{resolved_auth}/v1/auth/mcp/device/code",
-        method="POST",
-        headers={
-            "Content-Type": "application/x-www-form-urlencoded",
-            "Accept": "application/json",
-        },
-        body=form,
+    cached_client_id = (
+        _non_empty(existing.get("clientId"))
+        if existing and existing.get("authUrl") == resolved_auth
+        else None
     )
+    used_cached_client = cached_client_id is not None
+    client_id = cached_client_id or await _register_client(resolved_auth)
+
+    async def _request_device_code(cid: str) -> Tuple[int, Dict[str, Any]]:
+        form = urllib.parse.urlencode(
+            {
+                "client_id": cid,
+                "resource": f"{resolved_api}/mcp",
+                "scope": AGENT_OAUTH_SCOPES,
+            }
+        ).encode("utf-8")
+        return await asyncio.to_thread(
+            _http_json_sync,
+            f"{resolved_auth}/v1/auth/mcp/device/code",
+            method="POST",
+            headers={
+                "Content-Type": "application/x-www-form-urlencoded",
+                "Accept": "application/json",
+            },
+            body=form,
+        )
+
+    status, data = await _request_device_code(client_id)
+    if status >= 400 and used_cached_client and data.get("error") == "invalid_client":
+        used_cached_client = False
+        client_id = await _register_client(resolved_auth)
+        status, data = await _request_device_code(client_id)
+
     if status >= 400:
         raise RuntimeError(
             f"Device login start failed ({status}): {data.get('error_description') or data.get('error')}"
+        )
+
+    device_code = _non_empty(data.get("device_code"))
+    user_code = _non_empty(data.get("user_code"))
+    verification_uri = _non_empty(data.get("verification_uri"))
+    verification_uri_complete = _non_empty(data.get("verification_uri_complete")) or verification_uri
+    if not device_code or not user_code or not verification_uri:
+        raise RuntimeError(
+            "Device login start returned an incomplete response (missing device_code, user_code, or verification_uri)."
         )
 
     return {
         "apiUrl": resolved_api,
         "authUrl": resolved_auth,
         "clientId": client_id,
-        "deviceCode": str(data.get("device_code") or ""),
-        "userCode": str(data.get("user_code") or ""),
-        "verificationUri": str(data.get("verification_uri") or ""),
-        "verificationUriComplete": str(
-            data.get("verification_uri_complete") or data.get("verification_uri") or ""
-        ),
+        "deviceCode": device_code,
+        "userCode": user_code,
+        "verificationUri": verification_uri,
+        "verificationUriComplete": verification_uri_complete,
         "intervalSeconds": int(data.get("interval") or 5),
         "expiresInSeconds": int(data.get("expires_in") or 600),
     }
@@ -333,13 +358,18 @@ async def poll_device_login(
             },
             body=form,
         )
-        if status < 400 and isinstance(data.get("access_token"), str):
+        if status < 400:
+            access_token = _non_empty(data.get("access_token"))
+            if not access_token:
+                raise RuntimeError(
+                    "Device token exchange succeeded but returned an empty access_token."
+                )
             expires_in = float(data.get("expires_in") or 3600)
             stored = {
                 "apiUrl": start["apiUrl"],
                 "authUrl": start["authUrl"],
                 "clientId": start["clientId"],
-                "accessToken": data["access_token"],
+                "accessToken": access_token,
                 "expiresAtMs": int((time.time() + expires_in) * 1000),
             }
             save_stored_auth(stored, auth_path)
@@ -427,18 +457,24 @@ class HyperLiteMcpClient:
         self._client_name = client_name
         self._session_id: Optional[str] = None
         self._protocol_version: Optional[str] = None
+        self._session_epoch = 0
         self._next_id = 1
         self._initialized = False
         self._init_lock = asyncio.Lock()
         self._cached_tools: Optional[List[Dict[str, Any]]] = None
 
     def _reset_session(self) -> None:
+        self._session_epoch += 1
         self._initialized = False
         self._session_id = None
         self._protocol_version = None
         self._cached_tools = None
 
+    def close(self) -> None:
+        self._reset_session()
+
     async def _post_rpc(self, payload: Dict[str, Any], expect_response: bool) -> Optional[Dict[str, Any]]:
+        req_epoch = self._session_epoch
         headers = {
             "Authorization": f"Bearer {self._token}",
             "Content-Type": "application/json",
@@ -455,7 +491,7 @@ class HyperLiteMcpClient:
             headers=headers,
             body=json.dumps(payload).encode("utf-8"),
         )
-        if resp_headers.get("mcp-session-id"):
+        if resp_headers.get("mcp-session-id") and self._session_epoch == req_epoch:
             self._session_id = resp_headers["mcp-session-id"]
         if status >= 400:
             raise _McpHttpError(status, f"Hyper MCP HTTP {status}: {raw}")
@@ -493,6 +529,7 @@ class HyperLiteMcpClient:
         async with self._init_lock:
             if self._initialized:
                 return
+            init_epoch = self._session_epoch
             try:
                 rpc_id = self._next_id
                 self._next_id += 1
@@ -509,6 +546,8 @@ class HyperLiteMcpClient:
                     },
                     True,
                 )
+                if self._session_epoch != init_epoch:
+                    raise RuntimeError("Hyper MCP session was closed during initialization.")
                 init_res = (init_msg or {}).get("result") or {}
                 negotiated = init_res.get("protocolVersion") if isinstance(init_res, dict) else None
                 self._protocol_version = (
@@ -520,21 +559,24 @@ class HyperLiteMcpClient:
                     {"jsonrpc": "2.0", "method": "notifications/initialized", "params": {}},
                     False,
                 )
+                if self._session_epoch != init_epoch:
+                    raise RuntimeError("Hyper MCP session was closed during initialization.")
                 self._initialized = True
-            except Exception:
-                self._reset_session()
+            except BaseException:
+                if self._session_epoch == init_epoch:
+                    self._reset_session()
                 raise
 
     async def _with_session_retry(self, op: Callable[[], Awaitable[Any]]) -> Any:
         if not self._initialized:
             await self.initialize()
-        active_sid = self._session_id
+        active_epoch = self._session_epoch
         try:
             return await op()
         except _McpHttpError as exc:
             if exc.status == 404:
                 async with self._init_lock:
-                    if self._session_id == active_sid:
+                    if self._session_epoch == active_epoch:
                         self._reset_session()
                 await self.initialize()
                 return await op()
@@ -547,15 +589,17 @@ class HyperLiteMcpClient:
         async def _op() -> List[Dict[str, Any]]:
             if not refresh and self._cached_tools is not None:
                 return list(self._cached_tools)
+            req_epoch = self._session_epoch
             rpc_id = self._next_id
             self._next_id += 1
             msg = await self._post_rpc(
                 {"jsonrpc": "2.0", "id": rpc_id, "method": "tools/list", "params": {}},
                 True,
             )
-            tools = ((msg or {}).get("result") or {}).get("tools") or []
-            self._cached_tools = list(tools)
-            return list(self._cached_tools)
+            tools = list(((msg or {}).get("result") or {}).get("tools") or [])
+            if self._session_epoch == req_epoch:
+                self._cached_tools = tools
+            return list(tools)
 
         return await self._with_session_retry(_op)
 
@@ -608,6 +652,40 @@ class TurnContext:
         await self._send_cmd(cmd)
 
 
+async def _read_line_skipping_oversized(
+    stream: asyncio.StreamReader,
+) -> Tuple[bytes, bool]:
+    """Read one newline-terminated line, or cleanly discard an oversized line.
+
+    Returns ``(raw_bytes, skipped_oversized)``:
+      - Normal line (including trailing ``b"\\n"`` or final partial line at EOF): ``(line, False)``
+      - Clean EOF: ``(b"", False)``
+      - Oversized line (> stream limit): drains up to and including that line's
+        terminating ``b"\\n"`` without touching byte 0 of the next valid line,
+        returning ``(b"", True)`` (or ``(b"", False)`` if EOF occurs inside it).
+    """
+    try:
+        return await stream.readuntil(b"\n"), False
+    except asyncio.IncompleteReadError as exc:
+        return exc.partial, False
+    except asyncio.LimitOverrunError as exc:
+        if exc.consumed > 0:
+            await stream.readexactly(exc.consumed)
+        while True:
+            try:
+                await stream.readuntil(b"\n")
+                break
+            except asyncio.LimitOverrunError as more:
+                if more.consumed > 0:
+                    await stream.readexactly(more.consumed)
+                else:
+                    if not await stream.read(1):
+                        return b"", False
+            except asyncio.IncompleteReadError:
+                return b"", False
+        return b"", True
+
+
 class HyperCallBridge:
     """Async bridge spawning `hyper-headless-cli join --stdio-bridge` + canonical Hyper `/mcp`."""
 
@@ -628,6 +706,8 @@ class HyperCallBridge:
         self.phase: str = "connecting"
         self.meeting_tools: List[Dict[str, Any]] = []
         self.ready_event = asyncio.Event()
+        self._accepting_tasks: bool = False
+        self._pending_tasks: List[Dict[str, Any]] = []
         self._active_turns: Dict[str, Tuple[TurnContext, asyncio.Task[Any]]] = {}
         self._reader_task: Optional[asyncio.Task[Any]] = None
         self._stderr_task: Optional[asyncio.Task[Any]] = None
@@ -637,6 +717,20 @@ class HyperCallBridge:
     @property
     def last_stderr(self) -> str:
         return "\n".join(self._stderr_tail)
+
+    def start_delivering_tasks(self) -> None:
+        """Enable task delivery and drain any `task_received` events buffered during connect."""
+        if self.phase == "closed":
+            self._accepting_tasks = False
+            self._pending_tasks.clear()
+            return
+        self._accepting_tasks = True
+        queued = list(self._pending_tasks)
+        self._pending_tasks.clear()
+        for ev in queued:
+            if self.phase == "closed":
+                break
+            self._start_task(ev)
 
     @classmethod
     async def connect(
@@ -655,6 +749,8 @@ class HyperCallBridge:
         access_token: Optional[str] = None,
         cwd: Optional[str] = None,
         ready_timeout: float = 15.0,
+        stream_limit: int = SUBPROCESS_STREAM_LIMIT,
+        defer_task_delivery: bool = False,
     ) -> "HyperCallBridge":
         raw_api_url = _non_empty(api_url)
         validated_api_url = _normalize_origin(raw_api_url) if raw_api_url else None
@@ -711,7 +807,7 @@ class HyperCallBridge:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE,
             cwd=valid_cwd,
-            limit=SUBPROCESS_STREAM_LIMIT,
+            limit=stream_limit,
         )
 
         bridge = cls(proc, mcp, on_prompt)
@@ -720,34 +816,36 @@ class HyperCallBridge:
 
         try:
             await asyncio.wait_for(bridge.ready_event.wait(), timeout=ready_timeout)
+
+            if bridge.phase == "closed" or not bridge.session_id:
+                if bridge._stderr_task is not None:
+                    try:
+                        await asyncio.wait_for(bridge._stderr_task, timeout=1.0)
+                    except Exception:
+                        pass
+                stderr_tail = bridge.last_stderr
+                returncode = bridge._proc.returncode
+                detail = stderr_tail or f"exit_code={returncode}"
+                raise RuntimeError(f"hyper-headless-cli exited before joining call ({detail})")
+
+            if mcp is not None:
+                try:
+                    bridge.meeting_tools = await mcp.list_tools(refresh=True)
+                except Exception:
+                    bridge.meeting_tools = []
+
+            if bridge.phase == "closed":
+                stderr_tail = bridge.last_stderr
+                raise RuntimeError(
+                    f"hyper-headless-cli exited while initializing MCP tools ({stderr_tail or 'closed'})"
+                )
+
+            bridge.phase = "ready"
+            if not defer_task_delivery:
+                bridge.start_delivering_tasks()
         except BaseException:
             await bridge.disconnect()
             raise
-
-        if bridge.phase == "closed" or not bridge.session_id:
-            if bridge._stderr_task is not None:
-                try:
-                    await asyncio.wait_for(bridge._stderr_task, timeout=1.0)
-                except Exception:
-                    pass
-            stderr_tail = bridge.last_stderr
-            returncode = bridge._proc.returncode
-            await bridge.disconnect()
-            detail = stderr_tail or f"exit_code={returncode}"
-            raise RuntimeError(f"hyper-headless-cli exited before joining call ({detail})")
-
-        if mcp is not None:
-            try:
-                bridge.meeting_tools = await mcp.list_tools(refresh=True)
-            except Exception:
-                bridge.meeting_tools = []
-
-        if bridge.phase == "closed":
-            stderr_tail = bridge.last_stderr
-            await bridge.disconnect()
-            raise RuntimeError(
-                f"hyper-headless-cli exited while initializing MCP tools ({stderr_tail or 'closed'})"
-            )
 
         return bridge
 
@@ -793,11 +891,9 @@ class HyperCallBridge:
             return
         try:
             while True:
-                try:
-                    raw = await self._proc.stderr.readline()
-                except ValueError:
-                    # Single line exceeded stream limit; drain chunk so the pipe never stalls.
-                    raw = await self._proc.stderr.read(65536)
+                raw, skipped = await _read_line_skipping_oversized(self._proc.stderr)
+                if skipped:
+                    continue
                 if not raw:
                     break
                 line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
@@ -813,11 +909,8 @@ class HyperCallBridge:
         cancelled = False
         try:
             while True:
-                try:
-                    raw = await self._proc.stdout.readline()
-                except ValueError:
-                    # Drop an oversized unparseable stdout line without killing the bridge.
-                    _ = await self._proc.stdout.read(65536)
+                raw, skipped = await _read_line_skipping_oversized(self._proc.stdout)
+                if skipped:
                     continue
                 if not raw:
                     break
@@ -837,12 +930,16 @@ class HyperCallBridge:
                     self.meeting_name = str(ev.get("meeting_name") or "")
                     self.voice_enabled = bool(ev.get("voice_enabled"))
                     self.wake_word_available = bool(ev.get("wake_word_available"))
-                    self.phase = "ready"
                     self.ready_event.set()
                 elif ev_type == "state":
                     self.wake_word_available = bool(ev.get("wake_word_available", self.wake_word_available))
                 elif ev_type == "task_received":
-                    self._start_task(ev)
+                    if self.phase == "closed":
+                        continue
+                    if not self._accepting_tasks:
+                        self._pending_tasks.append(ev)
+                    else:
+                        self._start_task(ev)
                 elif ev_type == "ended":
                     break
         except asyncio.CancelledError:
@@ -850,10 +947,14 @@ class HyperCallBridge:
             raise
         finally:
             self.phase = "closed"
+            self._accepting_tasks = False
+            self._pending_tasks.clear()
             for turn, task in list(self._active_turns.values()):
                 turn.cancel_event.set()
                 task.cancel()
             self._active_turns.clear()
+            if self._mcp is not None:
+                self._mcp.close()
             if not cancelled and self._proc.returncode is None:
                 try:
                     await asyncio.wait_for(self._proc.wait(), timeout=2.0)
@@ -862,6 +963,8 @@ class HyperCallBridge:
             self.ready_event.set()
 
     def _start_task(self, ev: Dict[str, Any]) -> None:
+        if self.phase == "closed":
+            return
         task_id = str(ev.get("task_id") or f"task-{uuid.uuid4().hex[:8]}")
         turn = TurnContext(
             task_id=task_id,
@@ -874,6 +977,8 @@ class HyperCallBridge:
         )
 
         async def _run() -> None:
+            if self.phase == "closed" or turn.cancel_event.is_set():
+                return
             self.phase = "working"
             try:
                 answer = await self._on_prompt(turn)
@@ -903,6 +1008,10 @@ class HyperCallBridge:
 
     async def disconnect(self) -> None:
         self.phase = "closed"
+        self._accepting_tasks = False
+        self._pending_tasks.clear()
+        if self._mcp is not None:
+            self._mcp.close()
         turn_tasks = []
         for turn, task in list(self._active_turns.values()):
             turn.cancel_event.set()

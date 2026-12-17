@@ -46,6 +46,8 @@ export interface HeadlessCliJoinOptions {
   readonly env?: NodeJS.ProcessEnv;
   /** Optional stderr logger. */
   readonly onStderr?: (line: string) => void;
+  /** Grace timeout in ms before SIGTERM and before SIGKILL during `leave()` (default 2500ms). */
+  readonly leaveTimeoutMs?: number;
 }
 
 export function resolveHeadlessCliBinary(explicit?: string): string {
@@ -100,18 +102,27 @@ export function buildHeadlessCliJoinArgs(options: HeadlessCliJoinOptions): strin
 export class HyperHeadlessProcess extends EventEmitter {
   private readonly child: ChildProcess;
   private readonly onProcessExit: () => void;
+  private readonly leaveTimeoutMs: number;
+  private readonly exitFlushGraceMs = 250;
+  private readonly completeClose: (code: number | null, signal: NodeJS.Signals | null) => void;
+  private exitGraceTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
   private leaving = false;
   private leavePromise: Promise<void> | null = null;
   private closeResolvers: Array<() => void> = [];
   private stderrTail: string[] = [];
 
-  private constructor(child: ChildProcess, onStderr?: (line: string) => void) {
+  private constructor(
+    child: ChildProcess,
+    onStderr?: (line: string) => void,
+    leaveTimeoutMs = 2_500,
+  ) {
     super();
     this.child = child;
+    this.leaveTimeoutMs = leaveTimeoutMs;
 
     this.onProcessExit = () => {
-      if (!this.closed && this.child.exitCode === null) {
+      if (!this.closed && this.child.exitCode === null && this.child.signalCode === null) {
         try {
           this.child.kill("SIGKILL");
         } catch {
@@ -152,6 +163,10 @@ export class HyperHeadlessProcess extends EventEmitter {
     }
 
     const finalize = () => {
+      if (this.exitGraceTimer) {
+        clearTimeout(this.exitGraceTimer);
+        this.exitGraceTimer = null;
+      }
       process.off("exit", this.onProcessExit);
       rl.close();
       errRl?.close();
@@ -162,7 +177,21 @@ export class HyperHeadlessProcess extends EventEmitter {
       }
     };
 
+    this.completeClose = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (this.closed) return;
+      this.closed = true;
+      finalize();
+      const reason =
+        signal
+          ? `signal:${signal}`
+          : code === 0 || code === null
+            ? "exited"
+            : this.stderrTail.at(-1) ?? `exit_code:${code}`;
+      this.emit("close", code ?? 0, reason);
+    };
+
     child.on("error", (err: NodeJS.ErrnoException) => {
+      if (this.closed) return;
       this.closed = true;
       finalize();
       if (err.code === "ENOENT") {
@@ -177,18 +206,40 @@ export class HyperHeadlessProcess extends EventEmitter {
       }
     });
 
-    child.on("close", (code, signal) => {
-      if (this.closed) return;
-      this.closed = true;
-      finalize();
-      const reason =
-        signal
-          ? `signal:${signal}`
-          : code === 0 || code === null
-            ? "exited"
-            : this.stderrTail.at(-1) ?? `exit_code:${code}`;
-      this.emit("close", code ?? 0, reason);
+    child.once("exit", (code, signal) => {
+      if (this.closed || this.exitGraceTimer) return;
+      // Allow a short flush window for buffered stdout/stderr lines before
+      // forcibly tearing down inherited pipes (e.g. if a grandchild holds them).
+      this.exitGraceTimer = setTimeout(() => {
+        this.exitGraceTimer = null;
+        if (this.closed) return;
+        this.destroyPipes();
+        this.completeClose(code, signal);
+      }, this.exitFlushGraceMs);
+      this.exitGraceTimer.unref?.();
     });
+
+    child.on("close", (code, signal) => {
+      this.completeClose(code, signal);
+    });
+  }
+
+  private destroyPipes(): void {
+    try {
+      this.child.stdin?.destroy();
+    } catch {
+      // Ignore stream destroy errors.
+    }
+    try {
+      this.child.stdout?.destroy();
+    } catch {
+      // Ignore stream destroy errors.
+    }
+    try {
+      this.child.stderr?.destroy();
+    } catch {
+      // Ignore stream destroy errors.
+    }
   }
 
   static spawn(options: HeadlessCliJoinOptions = {}): HyperHeadlessProcess {
@@ -210,11 +261,17 @@ export class HyperHeadlessProcess extends EventEmitter {
       env: options.env ?? process.env,
       stdio: ["pipe", "pipe", "pipe"],
     });
-    return new HyperHeadlessProcess(child, options.onStderr);
+    return new HyperHeadlessProcess(child, options.onStderr, options.leaveTimeoutMs);
   }
 
   get isOpen(): boolean {
-    return !this.closed && !this.leaving && !this.child.killed && this.child.exitCode === null;
+    return (
+      !this.closed &&
+      !this.leaving &&
+      !this.child.killed &&
+      this.child.exitCode === null &&
+      this.child.signalCode === null
+    );
   }
 
   get lastStderr(): string {
@@ -279,31 +336,52 @@ export class HyperHeadlessProcess extends EventEmitter {
       }
 
       let sigkillTimer: ReturnType<typeof setTimeout> | null = null;
+      let postKillFallbackTimer: ReturnType<typeof setTimeout> | null = null;
       const sigtermTimer = setTimeout(() => {
-        if (!this.closed && this.child.exitCode === null) {
+        if (this.closed) {
+          return;
+        }
+        if (this.child.exitCode === null && this.child.signalCode === null) {
           try {
             this.child.kill("SIGTERM");
           } catch {
             // Ignore ESRCH.
           }
           sigkillTimer = setTimeout(() => {
-            if (!this.closed && this.child.exitCode === null) {
+            if (this.closed) {
+              return;
+            }
+            if (this.child.exitCode === null && this.child.signalCode === null) {
               try {
                 this.child.kill("SIGKILL");
               } catch {
                 // Ignore ESRCH.
               }
             }
-          }, 2_500);
+            postKillFallbackTimer = setTimeout(() => {
+              if (this.closed) {
+                return;
+              }
+              this.destroyPipes();
+              this.completeClose(this.child.exitCode, this.child.signalCode ?? "SIGKILL");
+            }, this.exitFlushGraceMs);
+            postKillFallbackTimer.unref?.();
+          }, this.leaveTimeoutMs);
           sigkillTimer.unref?.();
+        } else {
+          this.destroyPipes();
+          this.completeClose(this.child.exitCode, this.child.signalCode);
         }
-      }, 2_500);
+      }, this.leaveTimeoutMs);
       sigtermTimer.unref?.();
 
       this.closeResolvers.push(() => {
         clearTimeout(sigtermTimer);
         if (sigkillTimer) {
           clearTimeout(sigkillTimer);
+        }
+        if (postKillFallbackTimer) {
+          clearTimeout(postKillFallbackTimer);
         }
         resolve();
       });

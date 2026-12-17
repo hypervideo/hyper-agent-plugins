@@ -50,6 +50,8 @@ class HyperPlatformAdapter:
         self._bridge: Optional[HyperCallBridge] = None
         self._connect_lock = asyncio.Lock()
         self._connect_gen = 0
+        self._login_gen = 0
+        self._shutdown = False
         self._login_task: Optional[asyncio.Task[Any]] = None
 
     def set_message_handler(
@@ -62,6 +64,7 @@ class HyperPlatformAdapter:
         return self._bridge is not None and self._bridge.phase != "closed"
 
     async def cancel_background_login(self) -> None:
+        self._login_gen += 1
         task = self._login_task
         self._login_task = None
         if task is not None and not task.done():
@@ -74,8 +77,16 @@ class HyperPlatformAdapter:
                 pass
 
     def start_background_login(
-        self, start: Dict[str, Any], *, auth_path: Optional[str] = None
+        self,
+        start: Dict[str, Any],
+        *,
+        auth_path: Optional[str] = None,
+        expected_gen: Optional[int] = None,
     ) -> asyncio.Task[Any]:
+        if self._shutdown or (expected_gen is not None and expected_gen != self._login_gen):
+            raise RuntimeError("Hyper login was cancelled or superseded.")
+        if expected_gen is None:
+            self._login_gen += 1
         prev = self._login_task
         if prev is not None and not prev.done():
             prev.cancel()
@@ -92,6 +103,47 @@ class HyperPlatformAdapter:
 
         task.add_done_callback(_on_done)
         return task
+
+    async def login(
+        self,
+        *,
+        api_url: Optional[str] = None,
+        auth_url: Optional[str] = None,
+        wait: bool = False,
+        auth_path: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        if self._shutdown:
+            raise RuntimeError("Hermes Hyper plugin is shut down.")
+        await self.cancel_background_login()
+        self._login_gen += 1
+        gen = self._login_gen
+        start = await start_device_login(
+            api_url=api_url,
+            auth_url=auth_url,
+            auth_path=auth_path,
+        )
+        if self._shutdown or gen != self._login_gen:
+            raise RuntimeError("Hyper login was cancelled or superseded.")
+        if wait:
+            task = self.start_background_login(start, auth_path=auth_path, expected_gen=gen)
+            try:
+                stored = await task
+            except asyncio.CancelledError:
+                raise RuntimeError("Hyper login was cancelled or superseded.")
+            if self._shutdown or gen != self._login_gen:
+                raise RuntimeError("Hyper login was cancelled or superseded.")
+            return {
+                "signed_in": True,
+                "api_url": stored["apiUrl"],
+                "message": "Signed in to Hyper. You can now call `hyper_call_join` with no arguments.",
+            }
+        self.start_background_login(start, auth_path=auth_path, expected_gen=gen)
+        return {
+            "signed_in": False,
+            "user_code": start["userCode"],
+            "verification_url": start["verificationUriComplete"],
+            "message": f"Open {start['verificationUriComplete']} and approve code {start['userCode']}. Once approved, call `hyper_call_join` with no arguments.",
+        }
 
     async def connect(
         self,
@@ -147,11 +199,15 @@ class HyperPlatformAdapter:
                 access_token=access_token,
                 cwd=cwd,
                 ready_timeout=wait_ready_timeout,
+                defer_task_delivery=True,
             )
-            if gen != self._connect_gen:
+            if self._shutdown or gen != self._connect_gen or bridge.phase == "closed":
                 await bridge.disconnect()
-                raise RuntimeError("Hyper call join was cancelled or superseded while connecting.")
+                if self._shutdown or gen != self._connect_gen:
+                    raise RuntimeError("Hyper call join was cancelled or superseded while connecting.")
+                raise RuntimeError("hyper-headless-cli exited before adapter attached.")
             self._bridge = bridge
+            bridge.start_delivering_tasks()
 
             return {
                 "connected": True,
@@ -175,6 +231,7 @@ class HyperPlatformAdapter:
             return {"disconnected": True}
 
     async def shutdown(self) -> Dict[str, Any]:
+        self._shutdown = True
         await self.cancel_background_login()
         return await self.disconnect()
 
@@ -239,29 +296,12 @@ def register(ctx: Any) -> HyperPlatformAdapter:
 
     if hasattr(ctx, "register_tool"):
         async def _login(args: Dict[str, Any], **_kwargs: Any) -> str:
-            await adapter.cancel_background_login()
-            start = await start_device_login(
+            res = await adapter.login(
                 api_url=args.get("api_url"),
                 auth_url=args.get("auth_url"),
+                wait=args.get("wait") is True,
             )
-            if args.get("wait") is True:
-                stored = await poll_device_login(start)
-                return json.dumps(
-                    {
-                        "signed_in": True,
-                        "api_url": stored["apiUrl"],
-                        "message": "Signed in to Hyper. You can now call `hyper_call_join` with no arguments.",
-                    }
-                )
-            adapter.start_background_login(start)
-            return json.dumps(
-                {
-                    "signed_in": False,
-                    "user_code": start["userCode"],
-                    "verification_url": start["verificationUriComplete"],
-                    "message": f"Open {start['verificationUriComplete']} and approve code {start['userCode']}. Once approved, call `hyper_call_join` with no arguments.",
-                }
-            )
+            return json.dumps(res)
 
         async def _sessions(args: Dict[str, Any], **_kwargs: Any) -> str:
             sessions = await list_active_sessions(
@@ -386,7 +426,7 @@ def register(ctx: Any) -> HyperPlatformAdapter:
             toolset="hyper",
             schema={
                 "name": "hyper_call_tool",
-                "description": "Invoke any canonical Hyper MCP tool by name (documents, meetings, transcripts, files, links, calendars, workspaces).",
+                "description": "Invoke any canonical Hyper MCP tool by name (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces).",
                 "parameters": {
                     "type": "object",
                     "properties": {

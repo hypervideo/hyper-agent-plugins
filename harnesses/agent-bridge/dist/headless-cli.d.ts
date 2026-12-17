@@ -35,18 +35,25 @@ export interface HeadlessCliJoinOptions {
     readonly env?: NodeJS.ProcessEnv;
     /** Optional stderr logger. */
     readonly onStderr?: (line: string) => void;
+    /** Grace timeout in ms before SIGTERM and before SIGKILL during `leave()` (default 2500ms). */
+    readonly leaveTimeoutMs?: number;
 }
 export declare function resolveHeadlessCliBinary(explicit?: string): string;
 export declare function buildHeadlessCliJoinArgs(options: HeadlessCliJoinOptions): string[];
 export declare class HyperHeadlessProcess extends EventEmitter {
     private readonly child;
     private readonly onProcessExit;
+    private readonly leaveTimeoutMs;
+    private readonly exitFlushGraceMs;
+    private readonly completeClose;
+    private exitGraceTimer;
     private closed;
     private leaving;
     private leavePromise;
     private closeResolvers;
     private stderrTail;
     private constructor();
+    private destroyPipes;
     static spawn(options?: HeadlessCliJoinOptions): HyperHeadlessProcess;
     get isOpen(): boolean;
     get lastStderr(): string;

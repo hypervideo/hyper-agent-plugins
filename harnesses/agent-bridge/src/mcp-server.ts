@@ -7,7 +7,8 @@
  * Backed by `hyper-headless-cli join --stdio-bridge` (for local audio/media,
  * canonical transcription wake-word, local duplex voice, and bidirectional
  * Hyper Core agent tile signaling) + `hyper-lite`'s canonical `/mcp` server
- * (for meeting chat, canvas, docs, and context tools).
+ * (for documents, canvases, meetings, transcripts, summaries, links, files,
+ * calendars, and workspaces).
  *
  * Supports three modes:
  *  - `"claude-channel"`: Declares `capabilities.experimental["claude/channel"]`
@@ -259,7 +260,7 @@ const COMMON_BUILTIN_TOOLS: readonly McpToolDefinition[] = [
   {
     name: "hyper_call_tool",
     description:
-      "Invoke any tool on Hyper's canonical `/mcp` server (meeting chat, open canvas, docs, meeting context) by name.",
+      "Invoke any tool on Hyper's canonical `/mcp` server (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces) by name.",
     inputSchema: {
       type: "object",
       properties: {
@@ -303,8 +304,11 @@ export class HyperMcpServer {
   private activeWaits = new Map<JsonRpcId, ActiveWaitState>();
   private rl: ReturnType<typeof createInterface> | null = null;
   private closed = false;
+  private closePromise: Promise<void> | null = null;
   private joinGeneration = 0;
   private joinQueue: Promise<unknown> = Promise.resolve();
+  private connectAbortController: AbortController | null = null;
+  private loginGeneration = 0;
   private pendingLogin: {
     readonly start: DeviceLoginStart;
     readonly controller: AbortController;
@@ -346,22 +350,38 @@ export class HyperMcpServer {
     });
   }
 
+  private enqueueJoinOp<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.joinQueue.then(fn, fn);
+    this.joinQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
   private cancelPendingLogin(): void {
+    this.loginGeneration += 1;
     if (this.pendingLogin) {
       this.pendingLogin.controller.abort();
       this.pendingLogin = null;
     }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closePromise) {
+      return this.closePromise;
+    }
     this.closed = true;
     this.joinGeneration += 1;
+    this.connectAbortController?.abort();
     this.cancelPendingLogin();
-    if (this.rl) {
-      this.rl.close();
-      this.rl = null;
-    }
-    await this.cleanupSession("MCP server closed");
+    const rl = this.rl;
+    this.rl = null;
+    this.closePromise = this.enqueueJoinOp(async () => {
+      await this.cleanupSession("MCP server closed");
+    });
+    rl?.close();
+    return this.closePromise;
   }
 
   joinCall(
@@ -376,15 +396,8 @@ export class HyperMcpServer {
     } = {},
   ): Promise<HyperCallSessionReadyInfo> {
     const gen = ++this.joinGeneration;
-    const run = this.joinQueue.then(
-      () => this.joinCallSerialized(gen, args),
-      () => this.joinCallSerialized(gen, args),
-    );
-    this.joinQueue = run.then(
-      () => undefined,
-      () => undefined,
-    );
-    return run;
+    this.connectAbortController?.abort();
+    return this.enqueueJoinOp(() => this.joinCallSerialized(gen, args));
   }
 
   private async joinCallSerialized(
@@ -424,47 +437,100 @@ export class HyperMcpServer {
       ? { ...this.options.identity, title: args.displayName.trim() }
       : this.options.identity;
 
-    const session = await HyperCallSession.connect({
-      identity,
-      apiUrl: args.apiUrl,
-      meetingCode: args.meetingCode,
-      sessionId: args.sessionId,
-      configPath: args.configPath ?? this.options.configPath,
-      authPath: this.options.authPath,
-      voiceProvider: args.voiceProvider,
-      cliBin: this.options.cliBin,
-      cliCommand: this.options.cliCommand,
-      mcpClient: this.options.mcpClient,
-      cwd: this.activeJoinCwd,
-      log: this.log,
-      onReady: (info) => {
-        if (this.closed || gen !== this.joinGeneration) {
-          return;
+    const connectController = new AbortController();
+    this.connectAbortController = connectController;
+    let attachedSession: HyperCallSession | null = null;
+    let closedBeforeAttachReason: string | null = null;
+    let publishedToolsForJoin = false;
+
+    const handleSessionClose = (reason: string) => {
+      if (attachedSession && this.session === attachedSession) {
+        void this.cleanupSession(reason || "Call closed", false);
+        if (!this.closed) {
+          this.sendNotification("notifications/tools/list_changed", {});
+          if (this.options.mode === "claude-channel") {
+            this.sendNotification("notifications/claude/channel", {
+              content: `Disconnected from Hyper call (${reason || "session ended"}).`,
+              meta: { type: "disconnected" },
+            });
+          }
         }
-        this.remoteTools = info.tools.filter((t) => !RESERVED_TOOL_NAMES.has(t.name));
-        this.sendNotification("notifications/tools/list_changed", {});
-      },
-      onPrompt: (turn) => this.handleIncomingTurn(turn),
-    });
+      }
+    };
+
+    let session: HyperCallSession;
+    try {
+      session = await HyperCallSession.connect({
+        identity,
+        apiUrl: args.apiUrl,
+        meetingCode: args.meetingCode,
+        sessionId: args.sessionId,
+        configPath: args.configPath ?? this.options.configPath,
+        authPath: this.options.authPath,
+        voiceProvider: args.voiceProvider,
+        cliBin: this.options.cliBin,
+        cliCommand: this.options.cliCommand,
+        mcpClient: this.options.mcpClient,
+        cwd: this.activeJoinCwd,
+        signal: connectController.signal,
+        log: this.log,
+        onReady: (info) => {
+          if (this.closed || gen !== this.joinGeneration) {
+            return;
+          }
+          publishedToolsForJoin = true;
+          this.remoteTools = info.tools.filter((t) => !RESERVED_TOOL_NAMES.has(t.name));
+          this.sendNotification("notifications/tools/list_changed", {});
+        },
+        onClose: (_code: number, reason: string) => {
+          if (attachedSession) {
+            handleSessionClose(reason);
+          } else {
+            closedBeforeAttachReason = reason;
+          }
+        },
+        onPrompt: (turn) => this.handleIncomingTurn(turn),
+      });
+    } catch (err) {
+      if (publishedToolsForJoin && !this.session && gen === this.joinGeneration) {
+        this.remoteTools = [];
+        if (!this.closed) {
+          this.sendNotification("notifications/tools/list_changed", {});
+        }
+      }
+      throw err;
+    } finally {
+      if (this.connectAbortController === connectController) {
+        this.connectAbortController = null;
+      }
+    }
 
     if (this.closed || gen !== this.joinGeneration) {
+      if (publishedToolsForJoin && !this.session) {
+        this.remoteTools = [];
+        if (!this.closed) {
+          this.sendNotification("notifications/tools/list_changed", {});
+        }
+      }
       await session.disconnect();
       throw new Error("Hyper call join was cancelled or superseded while connecting.");
     }
 
-    this.session = session;
-    session.on("close", (_code: number, reason: string) => {
-      if (this.session === session) {
-        void this.cleanupSession(reason || "Call closed", false);
-        this.sendNotification("notifications/tools/list_changed", {});
-        if (this.options.mode === "claude-channel") {
-          this.sendNotification("notifications/claude/channel", {
-            content: `Disconnected from Hyper call (${reason || "session ended"}).`,
-            meta: { type: "disconnected" },
-          });
+    if (closedBeforeAttachReason !== null || session.phase === "closed") {
+      if (publishedToolsForJoin && !this.session) {
+        this.remoteTools = [];
+        if (!this.closed) {
+          this.sendNotification("notifications/tools/list_changed", {});
         }
       }
-    });
+      await session.disconnect();
+      throw new Error(
+        `hyper-headless-cli exited while finalizing session (${closedBeforeAttachReason || "closed"})`,
+      );
+    }
+
+    this.session = session;
+    attachedSession = session;
 
     return session.readyInfo!;
   }
@@ -594,7 +660,7 @@ export class HyperMcpServer {
         "Sign in once with `/hyper:login` (`hyper_call_login`), then call `hyper_call_join` with NO arguments to join your active Hyper call as an Agent tile.",
         'Incoming spoken requests arrive as `<channel source="hyper" turn_id="...">` events.',
         "While working, report milestones with `hyper_call_report_tool` (`{ turn_id, step }`) so the tile's task list stays up to date.",
-        "Use canonical Hyper MCP tools (chat, canvas, docs) only when requested or needed, and ALWAYS finish each task by calling `hyper_call_reply` with `turn_id` and a concise plain-text spoken `answer`.",
+        "Use canonical Hyper MCP tools (documents, canvases, meetings, transcripts, summaries, links, files, calendars, workspaces) only when requested or needed, and ALWAYS finish each task by calling `hyper_call_reply` with `turn_id` and a concise plain-text spoken `answer`.",
         "Call `hyper_call_leave` when done.",
       ].join("\n");
     }
@@ -611,7 +677,7 @@ export class HyperMcpServer {
     return [
       "Hyper Call MCP bridge (backed by local `hyper-headless-cli` + Hyper canonical `/mcp`).",
       "Sign in once via `hyper_call_login`, then call `hyper_call_join` with NO arguments to join your active Hyper call.",
-      "Use `hyper_call_wait_for_request` to receive spoken requests, `hyper_call_report_tool` (`{ turn_id, step }`) to update the tile task list, `hyper_call_tool` (or proxied Hyper MCP tools) for chat/canvas/docs, and finish each request with `hyper_call_reply`.",
+      "Use `hyper_call_wait_for_request` to receive spoken requests, `hyper_call_report_tool` (`{ turn_id, step }`) to update the tile task list, `hyper_call_tool` (or proxied Hyper MCP tools) for documents, canvases, meetings, transcripts, summaries, links, files, calendars, and workspaces, and finish each request with `hyper_call_reply`.",
     ].join("\n");
   }
 
@@ -724,13 +790,24 @@ export class HyperMcpServer {
         const authUrl = typeof args.auth_url === "string" ? args.auth_url : undefined;
         const wait = args.wait === true;
 
+        if (this.closed) {
+          throw new Error("MCP server is closed.");
+        }
         this.cancelPendingLogin();
+        const gen = ++this.loginGeneration;
 
         const start = await startDeviceLogin({
           apiUrl,
           authUrl,
           authPath: this.options.authPath,
         });
+        if (this.closed || gen !== this.loginGeneration) {
+          throw new Error("Hyper login was cancelled or superseded.");
+        }
+        if (this.pendingLogin) {
+          this.pendingLogin.controller.abort();
+          this.pendingLogin = null;
+        }
         const controller = new AbortController();
         const pending = {
           start,
@@ -755,6 +832,9 @@ export class HyperMcpServer {
 
         if (wait) {
           await pending.promise;
+          if (this.closed || gen !== this.loginGeneration || controller.signal.aborted) {
+            throw new Error("Hyper login was cancelled or superseded.");
+          }
           if (pending.error) {
             throw new Error(pending.error);
           }
@@ -1005,8 +1085,13 @@ export class HyperMcpServer {
 
       case "hyper_call_leave": {
         this.joinGeneration += 1;
-        await this.cleanupSession("Left call by user request");
-        this.sendNotification("notifications/tools/list_changed", {});
+        this.connectAbortController?.abort();
+        await this.enqueueJoinOp(async () => {
+          await this.cleanupSession("Left call by user request");
+        });
+        if (!this.closed) {
+          this.sendNotification("notifications/tools/list_changed", {});
+        }
         return textResult({ disconnected: true });
       }
 

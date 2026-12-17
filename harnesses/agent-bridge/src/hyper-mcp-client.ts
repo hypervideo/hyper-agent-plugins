@@ -3,8 +3,9 @@
  * canonical `/mcp` server (`https://api.prod.hyper.video/mcp`) using the
  * user's stored OAuth bearer token (`~/.hyper/auth.json`).
  *
- * Replaces the retired gateway WebSocket MCP tunnel so chat, canvas, docs, and
- * meeting context tools flow straight through Hyper's canonical MCP surface.
+ * Replaces the retired gateway WebSocket MCP tunnel so documents, canvases,
+ * meetings, transcripts, summaries, links, files, calendars, and workspaces
+ * tools flow straight through Hyper's canonical MCP surface.
  */
 
 import { normalizeOrigin } from "./auth.js";
@@ -79,6 +80,7 @@ export class HyperLiteMcpClient {
   private readonly fetchImpl: typeof fetch;
   private sessionId: string | null = null;
   private protocolVersion: string | null = null;
+  private sessionEpoch = 0;
   private nextId = 1;
   private initialized = false;
   private initPromise: Promise<void> | null = null;
@@ -98,6 +100,7 @@ export class HyperLiteMcpClient {
   }
 
   private resetSessionState(): void {
+    this.sessionEpoch += 1;
     this.initialized = false;
     this.sessionId = null;
     this.protocolVersion = null;
@@ -108,6 +111,7 @@ export class HyperLiteMcpClient {
     body: Record<string, unknown>,
     expectResponse: boolean,
   ): Promise<Record<string, unknown> | null> {
+    const reqEpoch = this.sessionEpoch;
     const headers: Record<string, string> = {
       authorization: `Bearer ${this.accessToken}`,
       "content-type": "application/json",
@@ -127,7 +131,7 @@ export class HyperLiteMcpClient {
     });
 
     const sid = res.headers.get("mcp-session-id");
-    if (sid) {
+    if (sid && this.sessionEpoch === reqEpoch) {
       this.sessionId = sid;
     }
 
@@ -185,6 +189,7 @@ export class HyperLiteMcpClient {
       return await this.initPromise;
     }
 
+    const initEpoch = this.sessionEpoch;
     const run = (async () => {
       const initMsg = await this.postRpc(
         {
@@ -202,6 +207,9 @@ export class HyperLiteMcpClient {
         },
         true,
       );
+      if (this.sessionEpoch !== initEpoch) {
+        throw new Error("Hyper MCP session was closed during initialization.");
+      }
       const initResult = initMsg?.result as { protocolVersion?: unknown } | undefined;
       this.protocolVersion =
         typeof initResult?.protocolVersion === "string" && initResult.protocolVersion.trim()
@@ -215,6 +223,9 @@ export class HyperLiteMcpClient {
         },
         false,
       );
+      if (this.sessionEpoch !== initEpoch) {
+        throw new Error("Hyper MCP session was closed during initialization.");
+      }
       this.initialized = true;
     })();
 
@@ -222,7 +233,9 @@ export class HyperLiteMcpClient {
     try {
       await run;
     } catch (err) {
-      this.resetSessionState();
+      if (this.sessionEpoch === initEpoch) {
+        this.resetSessionState();
+      }
       throw err;
     } finally {
       if (this.initPromise === run) {
@@ -235,12 +248,12 @@ export class HyperLiteMcpClient {
     if (!this.initialized) {
       await this.initialize();
     }
-    const activeSessionId = this.sessionId;
+    const activeEpoch = this.sessionEpoch;
     try {
       return await operation();
     } catch (err) {
       if (err instanceof McpHttpError && err.status === 404) {
-        if (this.sessionId === activeSessionId) {
+        if (this.sessionEpoch === activeEpoch) {
           this.resetSessionState();
         }
         await this.initialize();
@@ -258,6 +271,7 @@ export class HyperLiteMcpClient {
       if (!options?.refresh && this.cachedTools !== null) {
         return this.cachedTools;
       }
+      const reqEpoch = this.sessionEpoch;
       const msg = await this.postRpc(
         {
           jsonrpc: "2.0",
@@ -268,8 +282,11 @@ export class HyperLiteMcpClient {
         true,
       );
       const result = msg?.result as { tools?: McpToolDefinition[] } | undefined;
-      this.cachedTools = Array.isArray(result?.tools) ? result.tools : [];
-      return this.cachedTools;
+      const tools = Array.isArray(result?.tools) ? result.tools : [];
+      if (this.sessionEpoch === reqEpoch) {
+        this.cachedTools = tools;
+      }
+      return tools;
     });
   }
 

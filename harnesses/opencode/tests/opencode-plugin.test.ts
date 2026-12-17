@@ -185,4 +185,17 @@ describe("@hypervideo/opencode-plugin", () => {
     await hooks.tool!.hyper_call_leave!.execute({}, { sessionID: "oc-abort-sess" });
     assert.deepEqual(abortedIds, ["oc-abort-sess"]);
   });
+
+  it("throws an explicit error instead of registering empty-arg tools when neither @opencode-ai/plugin nor zod is installed", async () => {
+    const mockInput: OpenCodePluginInput = {
+      directory: process.cwd(),
+      client: {
+        session: {
+          prompt: async () => ({ data: { parts: [] } }),
+        },
+      },
+    };
+    const plugin = createHyperOpenCodePlugin();
+    await assert.rejects(() => plugin(mockInput), /requires.*@opencode-ai\/plugin/);
+  });
 });
