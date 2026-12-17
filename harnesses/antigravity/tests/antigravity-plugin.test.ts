@@ -23,13 +23,9 @@ describe("Antigravity (agy) Hyper plugin", () => {
   it("ships root plugin.json, mcp_config.json, rules/AGENTS.md, and skills/hyper-call/SKILL.md", () => {
     const manifest = JSON.parse(readFileSync(resolve(PLUGIN_ROOT, "plugin.json"), "utf8")) as {
       name: string;
-      mcpConfig: string;
-      rules: string[];
       skills: string[];
     };
     assert.equal(manifest.name, "hyper");
-    assert.equal(manifest.mcpConfig, "mcp_config.json");
-    assert.deepEqual(manifest.rules, ["rules/AGENTS.md"]);
     assert.deepEqual(manifest.skills, ["skills"]);
 
     const mcp = JSON.parse(readFileSync(resolve(PLUGIN_ROOT, "mcp_config.json"), "utf8")) as {

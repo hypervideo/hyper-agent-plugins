@@ -4,7 +4,5 @@
   "description": "Connect Antigravity (agy) directly into live Hyper video calls via hyper-headless-cli and Hyper canonical MCP",
   "author": "Hypervideo",
   "license": "MPL-2.0",
-  "mcpConfig": "mcp_config.json",
-  "rules": ["rules/AGENTS.md"],
   "skills": ["skills"]
 }
