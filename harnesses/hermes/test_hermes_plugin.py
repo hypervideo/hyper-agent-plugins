@@ -1074,6 +1074,263 @@ class TestHermesHyperPlugin(unittest.IsolatedAsyncioTestCase):
                 os.environ.pop("HERMES_EARLY_LOG", None)
                 os.environ.pop("HERMES_EARLY_PID", None)
 
+    async def test_disconnect_from_inside_active_voice_turn_without_self_cancellation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            cli_path = os.path.join(tmp, "self_leave_cli.py")
+            cmd_log = os.path.join(tmp, "cmds.jsonl")
+            pid_file = os.path.join(tmp, "cli.pid")
+            with open(cli_path, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import json, os, sys\n"
+                    "pid_path = os.environ['HERMES_SELF_LEAVE_PID']\n"
+                    "tmp_pid = pid_path + '.tmp'\n"
+                    "with open(tmp_pid, 'w', encoding='utf-8') as pf:\n"
+                    "  pf.write(str(os.getpid()))\n"
+                    "os.replace(tmp_pid, pid_path)\n"
+                    "sys.stdout.write(json.dumps({\n"
+                    "  'type': 'ready', 'session_id': 's-self', 'meeting_code': 'self-leave',\n"
+                    "  'meeting_name': 'Self Leave', 'participant_id': 'p1',\n"
+                    "  'owner_user_public_id': 'u1', 'voice_enabled': True, 'wake_word_available': False\n"
+                    "}) + '\\n')\n"
+                    "sys.stdout.write(json.dumps({\n"
+                    "  'type': 'task_received', 'task_id': 'task-self-leave', 'speaker_id': 'p1',\n"
+                    "  'speaker': 'Robin', 'request': 'Leave the call now', 'recent_transcript': ''\n"
+                    "}) + '\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "for line in sys.stdin:\n"
+                    "  line = line.strip()\n"
+                    "  if not line:\n"
+                    "    continue\n"
+                    "  cmd = json.loads(line)\n"
+                    "  with open(os.environ['HERMES_SELF_LEAVE_LOG'], 'a', encoding='utf-8') as lf:\n"
+                    "    lf.write(json.dumps(cmd) + '\\n')\n"
+                    "  if cmd.get('type') == 'leave':\n"
+                    "    sys.stdout.write(json.dumps({'type': 'ended', 'reason': 'leave'}) + '\\n')\n"
+                    "    sys.stdout.flush()\n"
+                    "    break\n"
+                )
+
+            os.environ["HERMES_SELF_LEAVE_LOG"] = cmd_log
+            os.environ["HERMES_SELF_LEAVE_PID"] = pid_file
+            try:
+                ctx = _FakeHermesContext()
+                adapter = hermes_plugin.register(ctx)
+                adapter._cli_command = [sys.executable, cli_path]  # type: ignore[attr-defined]
+
+                turn_done = asyncio.Event()
+                outcome: Dict[str, Any] = {
+                    "cancelled": False,
+                    "finished_without_cancel": False,
+                    "leave_result": None,
+                    "cancel_event_set": False,
+                }
+
+                async def handle_message(ev: Dict[str, Any]) -> str:
+                    try:
+                        res = json.loads(await ctx.tools["hyper_call_leave"]["handler"]({}))
+                        outcome["leave_result"] = res
+                        outcome["cancel_event_set"] = ev["cancel_event"].is_set()
+                        outcome["finished_without_cancel"] = True
+                        return "Left the call."
+                    except asyncio.CancelledError:
+                        outcome["cancelled"] = True
+                        raise
+                    finally:
+                        turn_done.set()
+
+                adapter.set_message_handler(handle_message)
+                await adapter.connect(
+                    auth_path=os.path.join(tmp, "missing-auth.json"),
+                    wait_ready_timeout=5.0,
+                )
+                await asyncio.wait_for(turn_done.wait(), timeout=5.0)
+                await asyncio.sleep(0.05)
+
+                self.assertFalse(outcome["cancelled"])
+                self.assertTrue(outcome["finished_without_cancel"])
+                self.assertEqual(outcome["leave_result"], {"disconnected": True})
+                self.assertTrue(outcome["cancel_event_set"])
+                self.assertFalse(adapter.is_connected)
+
+                with open(pid_file, "r", encoding="utf-8") as pf:
+                    cli_pid = int(pf.read().strip())
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(cli_pid, 0)
+
+                with open(cmd_log, "r", encoding="utf-8") as lf:
+                    cmds = [json.loads(line) for line in lf if line.strip()]
+                self.assertTrue(any(c.get("type") == "leave" for c in cmds))
+                self.assertFalse(any(c.get("type") in ("task_reply", "task_failed") for c in cmds))
+            finally:
+                os.environ.pop("HERMES_SELF_LEAVE_LOG", None)
+                os.environ.pop("HERMES_SELF_LEAVE_PID", None)
+
+    async def test_connect_shutdown_guards_inflight_cancellation_and_login_wait_timeout(self) -> None:
+        from http.server import ThreadingHTTPServer
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # 1) connect() after shutdown() raises RuntimeError without spawning subprocess.
+            spawned_marker = os.path.join(tmp, "spawned.txt")
+            marker_cli = os.path.join(tmp, "marker_cli.py")
+            with open(marker_cli, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import os\n"
+                    f"with open({spawned_marker!r}, 'w', encoding='utf-8') as f:\n"
+                    "  f.write('spawned')\n"
+                )
+            closed_adapter = hermes_plugin.HyperPlatformAdapter(cli_command=[sys.executable, marker_cli])
+            await closed_adapter.shutdown()
+            with self.assertRaisesRegex(RuntimeError, "shut down"):
+                await closed_adapter.connect(auth_path=os.path.join(tmp, "missing-auth.json"))
+            self.assertFalse(os.path.exists(spawned_marker))
+
+            # 2) disconnect() and shutdown() cancel an in-flight connect() promptly and reap subprocess.
+            hang_cli = os.path.join(tmp, "hang_cli.py")
+            with open(hang_cli, "w", encoding="utf-8") as fh:
+                fh.write(
+                    "import os, sys\n"
+                    "pid_path = os.environ['HERMES_HANG_PID']\n"
+                    "tmp_pid = pid_path + '.tmp'\n"
+                    "with open(tmp_pid, 'w', encoding='utf-8') as pf:\n"
+                    "  pf.write(str(os.getpid()))\n"
+                    "os.replace(tmp_pid, pid_path)\n"
+                    "for _line in sys.stdin:\n"
+                    "  pass\n"
+                )
+
+            pid_file_1 = os.path.join(tmp, "hang1.pid")
+            os.environ["HERMES_HANG_PID"] = pid_file_1
+            try:
+                disc_adapter = hermes_plugin.HyperPlatformAdapter(cli_command=[sys.executable, hang_cli])
+                connect_task_1 = asyncio.create_task(
+                    disc_adapter.connect(
+                        auth_path=os.path.join(tmp, "missing-auth.json"),
+                        wait_ready_timeout=15.0,
+                    )
+                )
+                for _ in range(250):
+                    if os.path.exists(pid_file_1):
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(os.path.exists(pid_file_1))
+                with open(pid_file_1, "r", encoding="utf-8") as pf:
+                    pid1 = int(pf.read().strip())
+
+                t0 = time.monotonic()
+                disc_res = await disc_adapter.disconnect()
+                self.assertLess(time.monotonic() - t0, 5.0)
+                self.assertEqual(disc_res["disconnected"], False)
+                with self.assertRaises(RuntimeError):
+                    await connect_task_1
+                self.assertIsNone(disc_adapter._connect_task)
+                self.assertFalse(disc_adapter.is_connected)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid1, 0)
+
+                pid_file_2 = os.path.join(tmp, "hang2.pid")
+                os.environ["HERMES_HANG_PID"] = pid_file_2
+                shut_adapter = hermes_plugin.HyperPlatformAdapter(cli_command=[sys.executable, hang_cli])
+                connect_task_2 = asyncio.create_task(
+                    shut_adapter.connect(
+                        auth_path=os.path.join(tmp, "missing-auth.json"),
+                        wait_ready_timeout=15.0,
+                    )
+                )
+                for _ in range(250):
+                    if os.path.exists(pid_file_2):
+                        break
+                    await asyncio.sleep(0.02)
+                self.assertTrue(os.path.exists(pid_file_2))
+                with open(pid_file_2, "r", encoding="utf-8") as pf:
+                    pid2 = int(pf.read().strip())
+
+                t1 = time.monotonic()
+                await shut_adapter.shutdown()
+                self.assertLess(time.monotonic() - t1, 5.0)
+                with self.assertRaises(RuntimeError):
+                    await connect_task_2
+                self.assertIsNone(shut_adapter._connect_task)
+                self.assertFalse(shut_adapter.is_connected)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(pid2, 0)
+            finally:
+                os.environ.pop("HERMES_HANG_PID", None)
+
+            # 3) External asyncio.wait_for(adapter.login(wait=True), ...) raises TimeoutError (not RuntimeError),
+            #    while internal shutdown() cancellation during login(wait=True) still raises RuntimeError.
+            class _PendingLoginHandler(BaseHTTPRequestHandler):
+                def log_message(self, _fmt: str, *_args: Any) -> None:
+                    return
+
+                def _send(self, code: int, payload: Dict[str, Any]) -> None:
+                    raw = json.dumps(payload).encode("utf-8")
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(raw)))
+                    self.end_headers()
+                    self.wfile.write(raw)
+
+                def do_POST(self) -> None:
+                    length = int(self.headers.get("Content-Length") or "0")
+                    _ = self.rfile.read(length)
+                    base_url = f"http://127.0.0.1:{self.server.server_port}"  # type: ignore[attr-defined]
+                    if self.path == "/v1/auth/mcp/register":
+                        self._send(201, {"client_id": "py_wait_cid"})
+                    elif self.path == "/v1/auth/mcp/device/code":
+                        self._send(
+                            200,
+                            {
+                                "device_code": "py_wait_dev",
+                                "user_code": "WAIT-1234",
+                                "verification_uri": f"{base_url}/oauth/mcp/device",
+                                "interval": 5,
+                                "expires_in": 60,
+                            },
+                        )
+                    elif self.path == "/v1/auth/mcp/token":
+                        self._send(400, {"error": "authorization_pending"})
+                    else:
+                        self._send(404, {})
+
+            login_srv = ThreadingHTTPServer(("127.0.0.1", 0), _PendingLoginHandler)
+            login_thread = threading.Thread(target=login_srv.serve_forever, daemon=True)
+            login_thread.start()
+            login_base = f"http://127.0.0.1:{login_srv.server_port}"
+            try:
+                wait_adapter = hermes_plugin.HyperPlatformAdapter()
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(
+                        wait_adapter.login(
+                            api_url=login_base,
+                            auth_url=login_base,
+                            wait=True,
+                            auth_path=os.path.join(tmp, "wait-timeout-auth.json"),
+                        ),
+                        timeout=0.15,
+                    )
+                self.assertIsNone(wait_adapter._login_task)
+
+                shut_login_task = asyncio.create_task(
+                    wait_adapter.login(
+                        api_url=login_base,
+                        auth_url=login_base,
+                        wait=True,
+                        auth_path=os.path.join(tmp, "wait-shutdown-auth.json"),
+                    )
+                )
+                for _ in range(100):
+                    if wait_adapter._login_task is not None:
+                        break
+                    await asyncio.sleep(0.01)
+                self.assertIsNotNone(wait_adapter._login_task)
+                await wait_adapter.shutdown()
+                with self.assertRaises(RuntimeError):
+                    await shut_login_task
+                self.assertIsNone(wait_adapter._login_task)
+            finally:
+                login_srv.shutdown()
+                login_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1007,6 +1007,7 @@ class HyperCallBridge:
         self._active_turns[task_id] = (turn, task)
 
     async def disconnect(self) -> None:
+        current = asyncio.current_task()
         self.phase = "closed"
         self._accepting_tasks = False
         self._pending_tasks.clear()
@@ -1015,8 +1016,9 @@ class HyperCallBridge:
         turn_tasks = []
         for turn, task in list(self._active_turns.values()):
             turn.cancel_event.set()
-            task.cancel()
-            turn_tasks.append(task)
+            if task is not current:
+                task.cancel()
+                turn_tasks.append(task)
         self._active_turns.clear()
         if turn_tasks:
             await asyncio.gather(*turn_tasks, return_exceptions=True)
@@ -1051,7 +1053,7 @@ class HyperCallBridge:
                 pass
 
         for bg_task in (self._reader_task, self._stderr_task):
-            if bg_task is not None and not bg_task.done():
+            if bg_task is not None and bg_task is not current and not bg_task.done():
                 bg_task.cancel()
                 try:
                     await bg_task

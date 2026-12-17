@@ -392,4 +392,108 @@ describe("@hypervideo/pi-hyper extension", () => {
 
     await commands.get("hyper")!("leave", ctx);
   });
+
+  it("turn timeout fails with task_failed (not task_reply) when ctx.abort() synchronously triggers agent_end", async () => {
+    env = new MockHeadlessEnv();
+    await env.start();
+    Object.assign(process.env, env.env);
+
+    const listeners = new Map<
+      string,
+      Array<(e: PiEventPayload, ctx: PiExtensionContext) => void | Promise<void>>
+    >();
+    const commands = new Map<
+      string,
+      (args: string, ctx: PiExtensionContext) => Promise<void> | void
+    >();
+    let abortCalls = 0;
+    let syncAgentEndRan = false;
+
+    const ctx: PiExtensionContext = {
+      cwd: process.cwd(),
+      isIdle: () => true,
+      ui: {
+        setStatus: () => {},
+        setWidget: () => {},
+        notify: () => {},
+      },
+      abort: () => {
+        abortCalls += 1;
+        syncAgentEndRan = true;
+        // Synchronously fire agent_end inside abort() with partial assistant text.
+        for (const fn of listeners.get("agent_end") ?? []) {
+          void fn(
+            {
+              messages: [
+                { role: "assistant", content: "Partial reply from synchronous abort" },
+              ],
+            },
+            ctx,
+          );
+        }
+      },
+    };
+
+    const emit = async (event: string, payload: PiEventPayload) => {
+      for (const fn of listeners.get(event) ?? []) {
+        await fn(payload, ctx);
+      }
+    };
+
+    const api: PiExtensionAPI = {
+      on: (event, fn) => {
+        const arr = listeners.get(event) ?? [];
+        arr.push(fn);
+        listeners.set(event, arr);
+      },
+      registerCommand: (name, def) => commands.set(name, def.handler),
+      registerTool: () => {},
+      sendUserMessage: () => {},
+    };
+
+    const extension = createHyperPiExtension({
+      cliCommand: env.cliCommand,
+      mcpClient: null,
+      turnTimeoutMs: 60,
+    });
+    extension(api);
+
+    await commands.get("hyper")!("join", ctx);
+    const conn = await env.waitForConnection();
+
+    conn.emit({
+      type: "task_received",
+      task_id: "task-sync-abort-timeout",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Hang until timeout",
+      recent_transcript: "",
+    });
+    await new Promise((r) => setTimeout(r, 15));
+
+    // Also record partial streamed assistant text before timeout fires.
+    await emit("message_end", {
+      message: { role: "assistant", content: "Streamed partial text" },
+    });
+
+    const failed = await conn.waitForCommand(
+      (c) => c.type === "task_failed" && c.task_id === "task-sync-abort-timeout",
+    );
+    await new Promise((r) => setTimeout(r, 30));
+
+    assert.equal(failed.type, "task_failed");
+    if (failed.type === "task_failed") {
+      assert.ok(failed.error.includes("Timed out"));
+    }
+    assert.equal(abortCalls, 1);
+    assert.equal(syncAgentEndRan, true);
+    assert.equal(
+      conn.commands.some(
+        (c) => c.type === "task_reply" && c.task_id === "task-sync-abort-timeout",
+      ),
+      false,
+    );
+
+    await commands.get("hyper")!("leave", ctx);
+  });
 });

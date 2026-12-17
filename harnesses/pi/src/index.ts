@@ -351,12 +351,12 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
 
                   const timeoutMs = extOptions.turnTimeoutMs ?? 300_000;
                   const timer = setTimeout(() => {
+                    fail(new Error(`Timed out waiting for Pi response (${timeoutMs}ms)`));
                     try {
                       latestCtx?.abort?.();
                     } catch {
                       // Best-effort abort on timeout.
                     }
-                    fail(new Error(`Timed out waiting for Pi response (${timeoutMs}ms)`));
                   }, timeoutMs);
                   timer.unref?.();
 

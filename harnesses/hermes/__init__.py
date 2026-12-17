@@ -50,9 +50,16 @@ class HyperPlatformAdapter:
         self._bridge: Optional[HyperCallBridge] = None
         self._connect_lock = asyncio.Lock()
         self._connect_gen = 0
+        self._connect_task: Optional[asyncio.Task[Any]] = None
         self._login_gen = 0
         self._shutdown = False
         self._login_task: Optional[asyncio.Task[Any]] = None
+
+    def _cancel_inflight_connect(self) -> None:
+        task = self._connect_task
+        self._connect_task = None
+        if task is not None and not task.done():
+            task.cancel()
 
     def set_message_handler(
         self, handler: Callable[[Dict[str, Any]], Awaitable[Optional[str]]]
@@ -115,6 +122,8 @@ class HyperPlatformAdapter:
         if self._shutdown:
             raise RuntimeError("Hermes Hyper plugin is shut down.")
         await self.cancel_background_login()
+        if self._shutdown:
+            raise RuntimeError("Hermes Hyper plugin is shut down.")
         self._login_gen += 1
         gen = self._login_gen
         start = await start_device_login(
@@ -129,7 +138,17 @@ class HyperPlatformAdapter:
             try:
                 stored = await task
             except asyncio.CancelledError:
-                raise RuntimeError("Hyper login was cancelled or superseded.")
+                if self._shutdown or gen != self._login_gen:
+                    raise RuntimeError("Hyper login was cancelled or superseded.") from None
+                if not task.done():
+                    task.cancel()
+                    try:
+                        await task
+                    except BaseException:
+                        pass
+                if self._login_task is task:
+                    self._login_task = None
+                raise
             if self._shutdown or gen != self._login_gen:
                 raise RuntimeError("Hyper login was cancelled or superseded.")
             return {
@@ -158,15 +177,22 @@ class HyperPlatformAdapter:
         cwd: Optional[str] = None,
         wait_ready_timeout: float = 15.0,
     ) -> Dict[str, Any]:
+        if self._shutdown:
+            raise RuntimeError("Hyper adapter is shut down.")
         self._connect_gen += 1
         gen = self._connect_gen
+        self._cancel_inflight_connect()
         async with self._connect_lock:
+            if self._shutdown:
+                raise RuntimeError("Hyper adapter is shut down.")
             if gen != self._connect_gen:
                 raise RuntimeError("Hyper call join was superseded before connecting.")
             if self._bridge is not None:
                 prev = self._bridge
                 self._bridge = None
                 await prev.disconnect()
+            if self._shutdown:
+                raise RuntimeError("Hyper adapter is shut down.")
             if gen != self._connect_gen:
                 raise RuntimeError("Hyper call join was superseded before connecting.")
 
@@ -185,22 +211,48 @@ class HyperPlatformAdapter:
                 }
                 return await self._message_handler(event)
 
-            bridge = await HyperCallBridge.connect(
-                _on_prompt,
-                name="Hermes",
-                api_url=api_url,
-                meeting_code=meeting_code,
-                session_id=session_id,
-                config_path=config_path,
-                auth_path=auth_path,
-                cli_bin=self._cli_bin,
-                cli_command=self._cli_command,
-                mcp_url=mcp_url,
-                access_token=access_token,
-                cwd=cwd,
-                ready_timeout=wait_ready_timeout,
-                defer_task_delivery=True,
+            connect_task = asyncio.create_task(
+                HyperCallBridge.connect(
+                    _on_prompt,
+                    name="Hermes",
+                    api_url=api_url,
+                    meeting_code=meeting_code,
+                    session_id=session_id,
+                    config_path=config_path,
+                    auth_path=auth_path,
+                    cli_bin=self._cli_bin,
+                    cli_command=self._cli_command,
+                    mcp_url=mcp_url,
+                    access_token=access_token,
+                    cwd=cwd,
+                    ready_timeout=wait_ready_timeout,
+                    defer_task_delivery=True,
+                )
             )
+            self._connect_task = connect_task
+            try:
+                bridge = await connect_task
+            except asyncio.CancelledError:
+                internally_cancelled = self._shutdown or gen != self._connect_gen
+                if self._connect_task is connect_task:
+                    self._connect_task = None
+                if not connect_task.done():
+                    connect_task.cancel()
+                    try:
+                        await connect_task
+                    except BaseException:
+                        pass
+                elif not connect_task.cancelled() and connect_task.exception() is None:
+                    await connect_task.result().disconnect()
+                if internally_cancelled:
+                    raise RuntimeError(
+                        "Hyper call join was cancelled or superseded while connecting."
+                    ) from None
+                raise
+            finally:
+                if self._connect_task is connect_task:
+                    self._connect_task = None
+
             if self._shutdown or gen != self._connect_gen or bridge.phase == "closed":
                 await bridge.disconnect()
                 if self._shutdown or gen != self._connect_gen:
@@ -222,6 +274,7 @@ class HyperPlatformAdapter:
 
     async def disconnect(self) -> Dict[str, Any]:
         self._connect_gen += 1
+        self._cancel_inflight_connect()
         async with self._connect_lock:
             if self._bridge is None:
                 return {"disconnected": False, "message": "Not connected to a Hyper call."}
@@ -232,6 +285,8 @@ class HyperPlatformAdapter:
 
     async def shutdown(self) -> Dict[str, Any]:
         self._shutdown = True
+        self._connect_gen += 1
+        self._cancel_inflight_connect()
         await self.cancel_background_login()
         return await self.disconnect()
 
