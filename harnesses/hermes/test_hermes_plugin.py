@@ -24,11 +24,8 @@ from bridge import (  # type: ignore[import-not-found]
 )
 
 FAKE_HEADLESS_CLI_PY = r'''
-import json, sys, threading
+import json, os, sys, threading
 
-log_path = sys.argv[-1]
-# Wait — read log path from env
-import os
 log_path = os.environ["HERMES_TEST_CMD_LOG"]
 task_trigger = os.environ["HERMES_TEST_TRIGGER"]
 

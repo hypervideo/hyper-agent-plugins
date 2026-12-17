@@ -14,16 +14,15 @@
  *    (`task_reply`), and failures (`task_failed`) back to the tile & voice model.
  */
 
-import { randomUUID } from "node:crypto";
 import { EventEmitter } from "node:events";
 import { resolveHyperAccessToken } from "./auth.js";
 import {
+  type ErrorBridgeEvent,
   type HeadlessCliJoinOptions,
   HyperHeadlessProcess,
   type ReadyBridgeEvent,
   type StateBridgeEvent,
   type TaskReceivedBridgeEvent,
-  type TranscriptBridgeEvent,
 } from "./headless-cli.js";
 import {
   HyperLiteMcpClient,
@@ -31,8 +30,6 @@ import {
   type McpToolDefinition,
 } from "./hyper-mcp-client.js";
 import type {
-  AcpToolKind,
-  AcpToolStatus,
   AgentIdentity,
   AgentTask,
   AgentTileState,
@@ -42,27 +39,12 @@ import type {
 export interface PromptTurnContext {
   readonly taskId: string;
   readonly sessionId: string;
-  readonly speakerId: string;
   readonly speaker: string;
   readonly prompt: string;
-  readonly recentTranscript: string;
   readonly systemInstructions: string;
   readonly signal: AbortSignal;
   /** Reports a live progress step shown on the Hyper agent tile task list. */
   readonly emitProgress: (step: string) => void;
-  /** Emits the concise spoken/tile answer for this task. */
-  readonly emitAnswer: (text: string, tileSummary?: string) => void;
-  /** Reports a tool start (mapped to `task_progress` on the Hyper agent tile). */
-  readonly emitToolStart: (title: string, kind?: AcpToolKind, toolCallId?: string) => string;
-  /** Reports a tool update (mapped to `task_progress` on the Hyper agent tile). */
-  readonly emitToolUpdate: (toolCallId: string, status: AcpToolStatus, title?: string) => void;
-  /** Calls any canonical `hyper-lite` `/mcp` tool (chat, canvas, docs, etc.). */
-  readonly callMeetingTool: (
-    name: string,
-    args?: Record<string, unknown>,
-  ) => Promise<McpToolCallResult>;
-  /** Lists currently available `hyper-lite` `/mcp` tools. */
-  readonly listMeetingTools: () => Promise<readonly McpToolDefinition[]>;
 }
 
 export interface HarnessTurnResult {
@@ -110,17 +92,15 @@ export interface HyperCallSessionOptions {
   readonly mcpUrl?: string;
   /** Optional explicit access token override for canonical MCP. */
   readonly accessToken?: string;
+  /** Serialize incoming `onPrompt` invocations one at a time (FIFO). */
+  readonly serializePrompts?: boolean;
   /** Called once `hyper-headless-cli` emits `ready` and MCP tools are discovered. */
   readonly onReady?: (info: HyperCallSessionReadyInfo) => void | Promise<void>;
   /** Handles each incoming spoken/voice-delegated task from the call. */
   readonly onPrompt: (turn: PromptTurnContext) => Promise<HarnessTurnResult | string | void>;
-  /** Called whenever the agent tile state updates. */
-  readonly onState?: (state: StateBridgeEvent) => void;
-  /** Called on live room transcript lines (when room transcription is enabled). */
-  readonly onTranscript?: (line: TranscriptBridgeEvent) => void;
   /** Ready handshake timeout in milliseconds (default 30s). */
   readonly readyTimeoutMs?: number;
-  /** Optional stderr logger from `hyper-headless-cli`. */
+  /** Optional diagnostic logger (receives stderr lines and bridge warnings). */
   readonly log?: (line: string) => void;
 }
 
@@ -131,7 +111,7 @@ export class HyperCallSession extends EventEmitter {
   private readonly mcp: HyperLiteMcpClient | null;
   private readonly options: HyperCallSessionOptions;
   private readonly activeTurns = new Map<string, AbortController>();
-  private readonly transcriptBuffer: TranscriptBridgeEvent[] = [];
+  private promptQueue: Promise<void> = Promise.resolve();
 
   private _phase: SessionPhase = "connecting";
   private _readyInfo: HyperCallSessionReadyInfo | null = null;
@@ -157,39 +137,33 @@ export class HyperCallSession extends EventEmitter {
       this._listenMode = ev.listen_mode;
       this._wakeWordAvailable = ev.wake_word_available;
       this._tasks = ev.tasks;
-      this.options.onState?.(ev);
-      this.emit("state", ev);
-    });
-
-    proc.on("transcript", (ev: TranscriptBridgeEvent) => {
-      if (ev.is_final) {
-        this.transcriptBuffer.push(ev);
-        if (this.transcriptBuffer.length > 50) {
-          this.transcriptBuffer.shift();
-        }
-      }
-      this.options.onTranscript?.(ev);
-      this.emit("transcript", ev);
     });
 
     proc.on("task_received", (ev: TaskReceivedBridgeEvent) => {
-      void this.handleTask(ev);
+      if (this.options.serializePrompts) {
+        this.promptQueue = this.promptQueue
+          .then(() => this.handleTask(ev))
+          .catch(() => undefined);
+      } else {
+        void this.handleTask(ev);
+      }
     });
 
-    proc.on("error", (err: unknown) => {
-      const error =
-        err instanceof Error
-          ? err
-          : typeof err === "object" && err !== null && "message" in err
-            ? new Error(String((err as { message: unknown }).message))
-            : new Error(String(err));
+    proc.on("error", (err: Error) => {
       if (this.listenerCount("error") > 0) {
-        this.emit("error", error);
+        this.emit("error", err);
+      }
+    });
+
+    proc.on("bridgeError", (ev: ErrorBridgeEvent) => {
+      this.log(`hyper-headless-cli bridge error: ${ev.message}`);
+      if (this.listenerCount("error") > 0) {
+        this.emit("error", new Error(ev.message));
       }
     });
 
     proc.on("close", (code: number, reason: string) => {
-      this.setPhase("closed");
+      this._phase = "closed";
       for (const [, controller] of this.activeTurns) {
         controller.abort(new Error(`Hyper call ended: ${reason}`));
       }
@@ -279,11 +253,9 @@ export class HyperCallSession extends EventEmitter {
     let tools: readonly McpToolDefinition[] = [];
     if (mcpClient) {
       try {
-        await mcpClient.initialize();
         tools = await mcpClient.listTools();
       } catch (err) {
-        session.emit(
-          "warning",
+        session.log(
           `Canonical Hyper MCP init skipped: ${err instanceof Error ? err.message : String(err)}`,
         );
       }
@@ -304,8 +276,7 @@ export class HyperCallSession extends EventEmitter {
     session._readyInfo = info;
     session._wakeWordAvailable = readyEvent.wake_word_available;
     session._listenMode = readyEvent.wake_word_available ? "wakeWord" : "manual";
-    session.setPhase("ready");
-    session.emit("ready", info);
+    session._phase = "ready";
     await options.onReady?.(info);
     return session;
   }
@@ -342,25 +313,10 @@ export class HyperCallSession extends EventEmitter {
     return this._tasks;
   }
 
-  get recentTranscript(): readonly TranscriptBridgeEvent[] {
-    return this.transcriptBuffer;
-  }
-
   /** Speaks or queues a short announcement into the call via `hyper-headless-cli`. */
   say(text: string): void {
     if (!text.trim()) return;
     this.proc.sendSay(text.trim());
-  }
-
-  /** Updates the agent tile display name and optional wake-word aliases. */
-  setName(name: string, wakeNames?: readonly string[]): void {
-    if (!name.trim()) return;
-    this.proc.setName(name.trim(), wakeNames);
-  }
-
-  /** Reports live progress for a specific task ID onto the agent tile. */
-  reportProgress(taskId: string, step: string): void {
-    this.proc.sendProgress(taskId, step);
   }
 
   /** Lists tools exposed by `hyper-lite`'s canonical `/mcp` server. */
@@ -384,19 +340,17 @@ export class HyperCallSession extends EventEmitter {
 
   /** Gracefully leaves the call and shuts down `hyper-headless-cli`. */
   disconnect(): void {
+    this._phase = "closed";
     for (const [, controller] of this.activeTurns) {
       controller.abort(new Error("Disconnected by user"));
     }
     this.activeTurns.clear();
     this.mcp?.close();
     this.proc.leave();
-    this.setPhase("closed");
   }
 
-  private setPhase(phase: SessionPhase): void {
-    if (this._phase === phase) return;
-    this._phase = phase;
-    this.emit("phase", phase);
+  private log(line: string): void {
+    this.options.log?.(line);
   }
 
   private buildSystemInstructions(): string {
@@ -415,38 +369,14 @@ export class HyperCallSession extends EventEmitter {
   }
 
   private async handleTask(ev: TaskReceivedBridgeEvent): Promise<void> {
+    if (this._phase === "closed") return;
     const controller = new AbortController();
     this.activeTurns.set(ev.task_id, controller);
-    this.setPhase("working");
+    this._phase = "working";
 
-    let answered = false;
     const emitProgress = (step: string) => {
       if (!step.trim() || controller.signal.aborted) return;
       this.proc.sendProgress(ev.task_id, step.trim());
-    };
-    const emitAnswer = (text: string, tileSummary?: string) => {
-      if (!text.trim() || answered || controller.signal.aborted) return;
-      answered = true;
-      this.proc.sendReply(ev.task_id, text.trim(), tileSummary);
-    };
-    const emitToolStart = (
-      title: string,
-      _kind: AcpToolKind = "other",
-      toolCallId = `tool-${randomUUID().slice(0, 8)}`,
-    ): string => {
-      emitProgress(title);
-      return toolCallId;
-    };
-    const emitToolUpdate = (
-      _toolCallId: string,
-      status: AcpToolStatus,
-      title?: string,
-    ) => {
-      if (title) {
-        emitProgress(title);
-      } else if (status === "failed") {
-        emitProgress("Tool step failed");
-      }
     };
 
     try {
@@ -457,18 +387,11 @@ export class HyperCallSession extends EventEmitter {
       const raw = await this.options.onPrompt({
         taskId: ev.task_id,
         sessionId: this._readyInfo?.sessionId ?? "hyper",
-        speakerId: ev.speaker_id,
         speaker: ev.speaker,
         prompt: promptText,
-        recentTranscript: ev.recent_transcript,
         systemInstructions: this.buildSystemInstructions(),
         signal: controller.signal,
         emitProgress,
-        emitAnswer,
-        emitToolStart,
-        emitToolUpdate,
-        callMeetingTool: (name, args) => this.callMeetingTool(name, args),
-        listMeetingTools: () => this.listMeetingTools(),
       });
 
       if (controller.signal.aborted) {
@@ -476,23 +399,23 @@ export class HyperCallSession extends EventEmitter {
       }
 
       if (typeof raw === "string") {
-        if (raw.trim() && !answered) {
-          emitAnswer(raw);
+        if (raw.trim()) {
+          this.proc.sendReply(ev.task_id, raw.trim());
         }
       } else if (raw && typeof raw === "object") {
-        if (raw.stopReason !== "cancelled" && raw.answer?.trim() && !answered) {
-          emitAnswer(raw.answer, raw.tileSummary);
+        if (raw.stopReason !== "cancelled" && raw.answer?.trim()) {
+          this.proc.sendReply(ev.task_id, raw.answer.trim(), raw.tileSummary);
         }
       }
     } catch (err) {
-      if (!controller.signal.aborted && !answered) {
+      if (!controller.signal.aborted) {
         const message = err instanceof Error ? err.message : String(err);
         this.proc.sendFailed(ev.task_id, message);
       }
     } finally {
       this.activeTurns.delete(ev.task_id);
-      if (this._phase !== "closed" && this.activeTurns.size === 0) {
-        this.setPhase("ready");
+      if (this.phase !== "closed" && this.activeTurns.size === 0) {
+        this._phase = "ready";
       }
     }
   }

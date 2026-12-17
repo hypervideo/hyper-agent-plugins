@@ -1,6 +1,6 @@
 # Hyper Plugin for OpenAI Codex CLI
 
-Native Codex CLI Marketplace plugin + `codex app-server` bridge powered by `hyper-headless-cli` and Hyper canonical `/mcp`.
+Native Codex CLI Marketplace plugin powered by `hyper-headless-cli` and Hyper canonical `/mcp`.
 
 ## Setup
 

@@ -1,5 +1,5 @@
 /**
- * Zero-dependency OAuth Device Flow (`hyper-agent login`) and active session
+ * Zero-dependency OAuth Device Flow (`hyper_call_login`) and active session
  * discovery for Hyper Agent Plugins.
  *
  * Shares `~/.hyper/auth.json` with `hyper-headless-cli` so signing in once
@@ -236,4 +236,3 @@ export async function listActiveCallSessions(options) {
     }
     return Array.isArray(json.sessions) ? json.sessions : [];
 }
-//# sourceMappingURL=auth.js.map

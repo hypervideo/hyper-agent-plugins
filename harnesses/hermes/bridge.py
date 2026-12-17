@@ -439,14 +439,11 @@ class HyperLiteMcpClient:
 class TurnContext:
     task_id: str
     session_id: str
-    speaker_id: str
     speaker: str
     prompt: str
     recent_transcript: str
     cancel_event: asyncio.Event
     _send_cmd: Callable[[Dict[str, Any]], Awaitable[None]]
-    _call_tool: Callable[[str, Dict[str, Any]], Awaitable[Dict[str, Any]]]
-    _list_tools: Callable[[], Awaitable[List[Dict[str, Any]]]]
     _emitted_answer: bool = field(default=False, init=False)
 
     async def emit_progress(self, step: str) -> None:
@@ -467,27 +464,6 @@ class TurnContext:
             cmd["tile_summary"] = tile_summary
         await self._send_cmd(cmd)
 
-    async def emit_tool_start(
-        self, title: str, _kind: str = "other", tool_call_id: Optional[str] = None
-    ) -> str:
-        tid = tool_call_id or f"tool-{uuid.uuid4().hex[:8]}"
-        await self.emit_progress(title)
-        return tid
-
-    async def emit_tool_update(
-        self, _tool_call_id: str, status: str, title: Optional[str] = None
-    ) -> None:
-        if title:
-            await self.emit_progress(title)
-        elif status == "failed":
-            await self.emit_progress("Tool step failed")
-
-    async def call_meeting_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-        return await self._call_tool(name, arguments or {})
-
-    async def list_meeting_tools(self) -> List[Dict[str, Any]]:
-        return await self._list_tools()
-
 
 class HyperCallBridge:
     """Async bridge spawning `hyper-headless-cli join --stdio-bridge` + canonical Hyper `/mcp`."""
@@ -504,7 +480,6 @@ class HyperCallBridge:
         self.session_id: Optional[str] = None
         self.meeting_code: Optional[str] = None
         self.meeting_name: Optional[str] = None
-        self.participant_id: Optional[str] = None
         self.voice_enabled: bool = False
         self.wake_word_available: bool = False
         self.phase: str = "connecting"
@@ -594,12 +569,6 @@ class HyperCallBridge:
         if text.strip():
             await self.send_command({"type": "say", "text": text.strip()})
 
-    async def list_meeting_tools(self, refresh: bool = False) -> List[Dict[str, Any]]:
-        if self._mcp is None:
-            return []
-        self.meeting_tools = await self._mcp.list_tools(refresh=refresh)
-        return list(self.meeting_tools)
-
     async def call_meeting_tool(self, name: str, arguments: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         if self._mcp is None:
             raise RuntimeError("Canonical Hyper MCP client is not configured (run `hyper_call_login` first).")
@@ -632,7 +601,6 @@ class HyperCallBridge:
                     self.session_id = str(ev.get("session_id") or "")
                     self.meeting_code = str(ev.get("meeting_code") or "")
                     self.meeting_name = str(ev.get("meeting_name") or "")
-                    self.participant_id = str(ev.get("participant_id") or "")
                     self.voice_enabled = bool(ev.get("voice_enabled"))
                     self.wake_word_available = bool(ev.get("wake_word_available"))
                     self.phase = "ready"
@@ -655,14 +623,11 @@ class HyperCallBridge:
         turn = TurnContext(
             task_id=task_id,
             session_id=self.session_id or "hyper",
-            speaker_id=str(ev.get("speaker_id") or ""),
             speaker=str(ev.get("speaker") or "Participant"),
             prompt=str(ev.get("request") or ""),
             recent_transcript=str(ev.get("recent_transcript") or ""),
             cancel_event=asyncio.Event(),
             _send_cmd=self.send_command,
-            _call_tool=self.call_meeting_tool,
-            _list_tools=self.list_meeting_tools,
         )
 
         async def _run() -> None:

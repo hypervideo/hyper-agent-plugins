@@ -30,21 +30,6 @@ except ImportError:  # pragma: no cover - direct script loading
     )
 
 
-def _classify_tool_kind(tool_name: str) -> str:
-    lower = tool_name.lower()
-    if any(k in lower for k in ("read", "view", "cat")):
-        return "read"
-    if any(k in lower for k in ("edit", "write", "patch")):
-        return "edit"
-    if any(k in lower for k in ("grep", "search", "find")):
-        return "search"
-    if any(k in lower for k in ("bash", "shell", "terminal", "exec", "run")):
-        return "execute"
-    if any(k in lower for k in ("fetch", "web", "http", "browser")):
-        return "fetch"
-    return "other"
-
-
 class HyperPlatformAdapter:
     """Hermes Messaging Gateway platform adapter backed by `hyper-headless-cli`."""
 
@@ -61,7 +46,6 @@ class HyperPlatformAdapter:
         self._cli_bin = cli_bin
         self._cli_command = cli_command
         self._bridge: Optional[HyperCallBridge] = None
-        self._inflight_tools: Dict[str, str] = {}
 
     def set_message_handler(
         self, handler: Callable[[Dict[str, Any]], Awaitable[Optional[str]]]
@@ -137,7 +121,6 @@ class HyperPlatformAdapter:
             return {"disconnected": False, "message": "Not connected to a Hyper call."}
         await self._bridge.disconnect()
         self._bridge = None
-        self._inflight_tools.clear()
         return {"disconnected": True}
 
     def status(self) -> Dict[str, Any]:
@@ -166,27 +149,19 @@ class HyperPlatformAdapter:
             raise RuntimeError("Not connected to a Hyper call. Call `hyper_call_join` first.")
         return await self._bridge.call_meeting_tool(name, arguments or {})
 
-    async def notify_tool_start(self, call_id: str, tool_name: str) -> None:
+    async def notify_tool_start(self, _call_id: str, tool_name: str) -> None:
         turn = self._bridge.current_turn if self._bridge else None
         if turn is None:
             return
-        acp_id = await turn.emit_tool_start(
-            f"Running {tool_name}", _classify_tool_kind(tool_name), call_id
-        )
-        self._inflight_tools[call_id] = acp_id
+        await turn.emit_progress(f"Running {tool_name}")
 
     async def notify_tool_end(
-        self, call_id: str, tool_name: str, *, failed: bool = False
+        self, _call_id: str, tool_name: str, *, failed: bool = False
     ) -> None:
         turn = self._bridge.current_turn if self._bridge else None
-        acp_id = self._inflight_tools.pop(call_id, None)
-        if turn is None or acp_id is None:
+        if turn is None:
             return
-        await turn.emit_tool_update(
-            acp_id,
-            "failed" if failed else "completed",
-            f"Finished {tool_name}",
-        )
+        await turn.emit_progress(f"Failed {tool_name}" if failed else f"Finished {tool_name}")
 
 
 def register(ctx: Any) -> HyperPlatformAdapter:
@@ -230,7 +205,7 @@ def register(ctx: Any) -> HyperPlatformAdapter:
 
         async def _join(args: Dict[str, Any], **_kwargs: Any) -> str:
             res = await adapter.connect(
-                meeting_code=args.get("meeting_code") or args.get("link"),
+                meeting_code=args.get("meeting_code"),
                 session_id=args.get("session_id"),
                 api_url=args.get("api_url"),
                 config_path=args.get("config"),

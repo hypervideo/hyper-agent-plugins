@@ -5,7 +5,7 @@ import {
   resolveHeadlessCliBinary,
 } from "../src/headless-cli.js";
 import { HyperLiteMcpClient } from "../src/hyper-mcp-client.js";
-import { parseBridgeEvent, serializeBridgeCommand } from "../src/protocol.js";
+import { parseBridgeEvent } from "../src/protocol.js";
 import { HyperCallSession } from "../src/session.js";
 import { MockHeadlessEnv } from "./helpers/mock-headless-env.js";
 
@@ -55,7 +55,7 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
     ]);
   });
 
-  it("parses BridgeEvent lines and serializes BridgeCommand lines", () => {
+  it("parses BridgeEvent lines cleanly", () => {
     const parsed = parseBridgeEvent(
       JSON.stringify({
         type: "task_received",
@@ -67,15 +67,7 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
       }),
     );
     assert.equal(parsed?.type, "task_received");
-    assert.equal(
-      serializeBridgeCommand({
-        type: "task_reply",
-        task_id: "task-1",
-        spoken_summary: "All tests pass.",
-        tile_summary: "Tests passing",
-      }),
-      '{"type":"task_reply","task_id":"task-1","spoken_summary":"All tests pass.","tile_summary":"Tests passing"}',
-    );
+    assert.equal(parseBridgeEvent("not json"), null);
   });
 
   it("connects via hyper-headless-cli, talks to canonical /mcp (SSE), handles tasks & manual mode", async () => {
@@ -106,7 +98,6 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
 
     const session = await HyperCallSession.connect({
       identity: {
-        program: "claude",
         name: "claude-code",
         title: "Claude Code",
         version: "0.2.0",
@@ -116,7 +107,6 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
       mcpClient,
       onPrompt: async (turn) => {
         turn.emitProgress("Running unit tests");
-        await turn.callMeetingTool("post_chat", { text: "Posted via canonical /mcp" });
         return { answer: "All tests pass.", tileSummary: "Tests green" };
       },
     });
@@ -127,6 +117,8 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
     assert.equal(session.wakeWordAvailable, false);
     assert.equal(session.listenMode, "manual");
     assert.equal(session.readyInfo?.voiceEnabled, false);
+
+    await session.callMeetingTool("post_chat", { text: "Posted via canonical /mcp" });
 
     conn.emit({
       type: "task_received",
@@ -149,6 +141,55 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
     session.say("Ready for the next task.");
     const sayCmd = await conn.waitForCommand((c) => c.type === "say");
     assert.equal(sayCmd.type === "say" ? sayCmd.text : "", "Ready for the next task.");
+
+    session.disconnect();
+    await conn.waitForCommand((c) => c.type === "leave");
+  });
+
+  it("serializes incoming tasks when serializePrompts is enabled and handles bridgeError safely", async () => {
+    env = new MockHeadlessEnv();
+    await env.start();
+    Object.assign(process.env, env.env);
+
+    const events: string[] = [];
+    const logs: string[] = [];
+
+    const session = await HyperCallSession.connect({
+      identity: { name: "test", title: "Test", version: "0.2.0" },
+      cliCommand: env.cliCommand,
+      mcpClient: null,
+      serializePrompts: true,
+      log: (line) => logs.push(line),
+      onPrompt: async (turn) => {
+        events.push(`start:${turn.taskId}`);
+        await new Promise((r) => setTimeout(r, 40));
+        events.push(`end:${turn.taskId}`);
+        return `done:${turn.taskId}`;
+      },
+    });
+
+    const conn = await env.waitForConnection();
+    conn.emit({ type: "error", message: "non-fatal voice warning" });
+    conn.emit({
+      type: "task_received",
+      task_id: "t1",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "First",
+      recent_transcript: "",
+    });
+    conn.emit({
+      type: "task_received",
+      task_id: "t2",
+      speaker_id: "p_1",
+      speaker: "Robin",
+      request: "Second",
+      recent_transcript: "",
+    });
+
+    await conn.waitForCommand((c) => c.type === "task_reply" && c.task_id === "t2");
+    assert.deepEqual(events, ["start:t1", "end:t1", "start:t2", "end:t2"]);
+    assert.ok(logs.some((l) => l.includes("non-fatal voice warning")));
 
     session.disconnect();
     await conn.waitForCommand((c) => c.type === "leave");

@@ -17,7 +17,6 @@ import {
   type BridgeCommand,
   type BridgeEvent,
   parseBridgeEvent,
-  serializeBridgeCommand,
 } from "./protocol.js";
 
 export interface HeadlessCliJoinOptions {
@@ -114,7 +113,7 @@ export class HyperHeadlessProcess extends EventEmitter {
         return;
       }
       this.emit("event", event);
-      this.emit(event.type, event);
+      this.emit(event.type === "error" ? "bridgeError" : event.type, event);
     });
 
     if (child.stderr) {
@@ -189,7 +188,7 @@ export class HyperHeadlessProcess extends EventEmitter {
     if (!this.isOpen || !this.child.stdin || this.child.stdin.destroyed) {
       return;
     }
-    this.child.stdin.write(`${serializeBridgeCommand(command)}\n`);
+    this.child.stdin.write(`${JSON.stringify(command)}\n`);
   }
 
   sendProgress(taskId: string, step: string): void {
@@ -213,14 +212,6 @@ export class HyperHeadlessProcess extends EventEmitter {
     this.send({ type: "say", text });
   }
 
-  setName(name: string, wakeNames?: readonly string[]): void {
-    this.send({
-      type: "set_name",
-      name,
-      ...(wakeNames ? { wake_names: wakeNames } : {}),
-    });
-  }
-
   leave(): void {
     if (this.closed) return;
     try {
@@ -241,4 +232,4 @@ export class HyperHeadlessProcess extends EventEmitter {
 export type ReadyBridgeEvent = Extract<BridgeEvent, { readonly type: "ready" }>;
 export type StateBridgeEvent = Extract<BridgeEvent, { readonly type: "state" }>;
 export type TaskReceivedBridgeEvent = Extract<BridgeEvent, { readonly type: "task_received" }>;
-export type TranscriptBridgeEvent = Extract<BridgeEvent, { readonly type: "transcript" }>;
+export type ErrorBridgeEvent = Extract<BridgeEvent, { readonly type: "error" }>;

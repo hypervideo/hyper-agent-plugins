@@ -55,7 +55,3 @@ export function parseBridgeEvent(raw) {
             return null;
     }
 }
-export function serializeBridgeCommand(command) {
-    return JSON.stringify(command);
-}
-//# sourceMappingURL=protocol.js.map

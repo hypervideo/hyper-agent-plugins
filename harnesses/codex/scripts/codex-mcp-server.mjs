@@ -10,7 +10,7 @@
  *    via `codex queue --thread <id> --message ... --resume`
  *
  * Resolution order:
- *  1. Bundled `../lib/agent-bridge.mjs` (zero-auth self-contained plugin install)
+ *  1. Vendored `../vendor/agent-bridge-cli.mjs` (self-contained plugin install)
  *  2. Sibling `../../agent-bridge/dist/cli.js` (monorepo / git checkout)
  *  3. Local `../node_modules/@hypervideo/agent-bridge/dist/cli.js`
  *  4. `npx -y @hypervideo/agent-bridge`
@@ -28,14 +28,11 @@ const bridgeArgs = [
   "codex",
   "--title",
   "Codex",
-  "--program",
-  "codex",
   ...process.argv.slice(2),
 ];
 
 const candidates = [
   resolve(here, "../vendor/agent-bridge-cli.mjs"),
-  resolve(here, "../lib/agent-bridge.mjs"),
   resolve(here, "../../agent-bridge/dist/cli.js"),
   resolve(here, "../node_modules/@hypervideo/agent-bridge/dist/cli.js"),
 ];

@@ -4,7 +4,7 @@ argument-hint: [api-url]
 allowed-tools: mcp__hyper__hyper_call_login, mcp__hyper__hyper_call_status
 ---
 
-Sign this machine in to the user's Hyper account so `/hyper:join` works with zero arguments and 1-click in-call approval.
+Sign this machine in to the user's Hyper account so `/hyper:join` works with zero arguments.
 
 Call `hyper_call_login`:
 

@@ -8,7 +8,7 @@ export type AgentTileState = "idle" | "listening" | "working" | "ready";
 
 export type ListenMode = "wakeWord" | "manual";
 
-export type AgentTaskStatus = "running" | "queued" | "completed" | "failed";
+export type AgentTaskStatus = "running" | "completed" | "failed";
 
 export interface AgentTask {
   readonly id: string;
@@ -18,21 +18,6 @@ export interface AgentTask {
   readonly currentStep?: string;
   readonly summary?: string;
 }
-
-export type AcpToolStatus = "pending" | "in_progress" | "completed" | "failed";
-
-export type AcpToolKind =
-  | "read"
-  | "edit"
-  | "delete"
-  | "move"
-  | "search"
-  | "execute"
-  | "think"
-  | "fetch"
-  | "other";
-
-export type ApproveMode = "all" | "ask" | "reject";
 
 export type JsonRpcId = string | number | null;
 
@@ -50,8 +35,6 @@ export interface JsonRpcMessage {
 }
 
 export interface AgentIdentity {
-  /** Machine program name (e.g. `"opencode"`, `"claude-code"`, `"codex"`). */
-  readonly program: string;
   /** Short agent identifier (e.g. `"claude-code"`). */
   readonly name: string;
   /** Human-readable tile/wake-word display name (e.g. `"Claude Code"`, `"OpenCode"`). */
@@ -131,11 +114,6 @@ export type BridgeCommand =
       readonly text: string;
     }
   | {
-      readonly type: "set_name";
-      readonly name: string;
-      readonly wake_names?: readonly string[];
-    }
-  | {
       readonly type: "leave";
     };
 
@@ -189,8 +167,4 @@ export function parseBridgeEvent(raw: string): BridgeEvent | null {
     default:
       return null;
   }
-}
-
-export function serializeBridgeCommand(command: BridgeCommand): string {
-  return JSON.stringify(command);
 }

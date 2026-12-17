@@ -2,7 +2,7 @@
 /**
  * Launcher for the Hyper Antigravity MCP server.
  *
- * Uses identity `program: "antigravity"`, `title: "Antigravity"` so Hyper's
+ * Uses identity `name: "antigravity"`, `title: "Antigravity"` so Hyper's
  * voice participant recognizes "Antigravity" / "Anti Gravity" / "Gemini" wake words.
  */
 
@@ -18,14 +18,11 @@ const bridgeArgs = [
   "antigravity",
   "--title",
   "Antigravity",
-  "--program",
-  "antigravity",
   ...process.argv.slice(2),
 ];
 
 const candidates = [
   resolve(here, "../vendor/agent-bridge-cli.mjs"),
-  resolve(here, "../lib/agent-bridge.mjs"),
   resolve(here, "../../agent-bridge/dist/cli.js"),
   resolve(here, "../node_modules/@hypervideo/agent-bridge/dist/cli.js"),
 ];

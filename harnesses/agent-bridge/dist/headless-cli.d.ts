@@ -51,7 +51,6 @@ export declare class HyperHeadlessProcess extends EventEmitter {
     sendReply(taskId: string, spokenSummary: string, tileSummary?: string): void;
     sendFailed(taskId: string, error: string): void;
     sendSay(text: string): void;
-    setName(name: string, wakeNames?: readonly string[]): void;
     leave(): void;
 }
 export type ReadyBridgeEvent = Extract<BridgeEvent, {
@@ -63,6 +62,6 @@ export type StateBridgeEvent = Extract<BridgeEvent, {
 export type TaskReceivedBridgeEvent = Extract<BridgeEvent, {
     readonly type: "task_received";
 }>;
-export type TranscriptBridgeEvent = Extract<BridgeEvent, {
-    readonly type: "transcript";
+export type ErrorBridgeEvent = Extract<BridgeEvent, {
+    readonly type: "error";
 }>;

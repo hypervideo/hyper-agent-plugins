@@ -15,20 +15,14 @@
  *    session via `notifications/claude/channel`.
  *  - `"codex-queue"`: Queues incoming voice requests directly into the active
  *    Codex thread via `codex queue --thread <id> --resume`.
- *  - `"standard"`: Standard MCP server for Antigravity or any MCP host.
+ *  - `"standard"`: Standard MCP server for Antigravity or any MCP host
+ *    (exposes `hyper_call_wait_for_request` for polling incoming turns).
  */
 import type { Readable, Writable } from "node:stream";
 import type { HyperLiteMcpClient } from "./hyper-mcp-client.js";
 import type { AgentIdentity } from "./protocol.js";
 import { type HyperCallSessionReadyInfo } from "./session.js";
 export type McpServerMode = "claude-channel" | "codex-queue" | "standard";
-export interface ResolvedCodexSession {
-    readonly threadId: string;
-    readonly cwd?: string;
-    readonly codexHome?: string;
-}
-export declare function inferCodexHome(cwdHint?: string): string;
-export declare function resolveActiveCodexSession(cwd?: string, codexHomeHint?: string): ResolvedCodexSession | null;
 export interface HyperMcpServerOptions {
     readonly mode: McpServerMode;
     readonly identity: AgentIdentity;
@@ -70,8 +64,8 @@ export declare class HyperMcpServer {
         readonly voiceProvider?: "openai-realtime" | "none";
         readonly cwd?: string;
     }): Promise<HyperCallSessionReadyInfo>;
+    private builtinTools;
     private handleIncomingTurn;
-    private queueIntoCodexThread;
     private cleanupSession;
     private write;
     private sendResult;

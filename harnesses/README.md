@@ -6,10 +6,10 @@ All 6 harness plugins wrap local `hyper-headless-cli join --stdio-bridge` (attes
 | --- | --- | --- |
 | `agent-bridge` | Shared TS driver + MCP/Channels server | `hyper-headless-cli` NDJSON + Hyper `/mcp` |
 | `claude-code` | Claude Code (Channels + Marketplace) | `agent-bridge claude-channel` |
-| `codex` | OpenAI Codex CLI (Marketplace + `codex app-server`) | `agent-bridge codex-plugin` / `hyper-codex` |
+| `codex` | OpenAI Codex CLI (Marketplace plugin) | `agent-bridge codex-plugin` |
 | `opencode` | OpenCode plugin | `HyperCallSession` |
 | `pi` | Pi Coding Agent extension | `HyperCallSession` |
-| `antigravity` | Antigravity (`agy`) MCP + Conversations client | `agent-bridge mcp-server` |
+| `antigravity` | Antigravity (`agy`) MCP plugin | `agent-bridge mcp-server` |
 | `hermes` | Hermes Agent (pure Python stdlib) | `asyncio` subprocess + Hyper `/mcp` |
 
 Run `./harnesses/test-all.sh` to build, typecheck, bundle, and test all 7 packages.

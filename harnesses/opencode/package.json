@@ -25,7 +25,7 @@
     "test": "bun test tests"
   },
   "dependencies": {
-    "@hypervideo/agent-bridge": "^0.1.0"
+    "@hypervideo/agent-bridge": "^0.2.0"
   },
   "peerDependencies": {
     "@opencode-ai/plugin": ">=1.0.0"

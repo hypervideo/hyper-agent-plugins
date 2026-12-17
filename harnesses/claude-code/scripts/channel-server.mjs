@@ -3,9 +3,10 @@
  * Launcher for the Hyper Claude Code Channels MCP server.
  *
  * Resolution order:
- *  1. Sibling `../../agent-bridge/dist/cli.js` (git marketplace checkout / monorepo)
- *  2. Local `node_modules/@hypervideo/agent-bridge/dist/cli.js`
- *  3. `npx -y @hypervideo/agent-bridge` (standalone marketplace install)
+ *  1. Vendored `../vendor/agent-bridge-cli.mjs` (standalone marketplace install)
+ *  2. Sibling `../../agent-bridge/dist/cli.js` (git marketplace checkout / monorepo)
+ *  3. Local `../node_modules/@hypervideo/agent-bridge/dist/cli.js`
+ *  4. `npx -y @hypervideo/agent-bridge`
  */
 
 import { spawn } from "node:child_process";
@@ -20,14 +21,11 @@ const bridgeArgs = [
   "claude-code",
   "--title",
   "Claude Code",
-  "--program",
-  "claude",
   ...process.argv.slice(2),
 ];
 
 const candidates = [
   resolve(here, "../vendor/agent-bridge-cli.mjs"),
-  resolve(here, "../lib/agent-bridge.mjs"),
   resolve(here, "../../agent-bridge/dist/cli.js"),
   resolve(here, "../node_modules/@hypervideo/agent-bridge/dist/cli.js"),
 ];

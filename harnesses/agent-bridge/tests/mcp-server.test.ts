@@ -40,7 +40,6 @@ function createHarness(mode: "claude-channel" | "standard", env: MockHeadlessEnv
       name: mode === "claude-channel" ? "claude-code" : "antigravity",
       title: mode === "claude-channel" ? "Claude Code" : "Antigravity",
       version: "0.2.0",
-      program: mode === "claude-channel" ? "claude" : "antigravity",
     },
     cliCommand: env.cliCommand,
     mcpClient: new HyperLiteMcpClient({
@@ -141,6 +140,7 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headle
     assert.ok(toolNames.includes("post_chat"));
     assert.ok(toolNames.includes("hyper_call_reply"));
     assert.ok(toolNames.includes("hyper_call_say"));
+    assert.ok(!toolNames.includes("hyper_call_wait_for_request"));
 
     conn.emit({
       type: "task_received",
@@ -159,7 +159,7 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headle
     await rpc("tools/call", { name: "post_chat", arguments: { text: "Hello from Claude plugin" } });
     await rpc("tools/call", {
       name: "hyper_call_report_tool",
-      arguments: { turn_id: turnId, title: "Posted note", kind: "execute", status: "in_progress" },
+      arguments: { turn_id: turnId, step: "Posted note" },
     });
     const prog = await conn.waitForCommand((c) => c.type === "task_progress");
     assert.equal(prog.type === "task_progress" ? prog.step : "", "Posted note");
@@ -191,6 +191,12 @@ describe("HyperMcpServer (Claude Channels & standard MCP modes over hyper-headle
     const init = await rpc("initialize", { protocolVersion: "2024-11-05", capabilities: {} });
     const initCaps = (init.result as { capabilities: { experimental?: unknown } }).capabilities;
     assert.equal(initCaps.experimental, undefined);
+
+    const listed = await rpc("tools/list");
+    const toolNames = (listed.result as { tools: Array<{ name: string }> }).tools.map(
+      (t) => t.name,
+    );
+    assert.ok(toolNames.includes("hyper_call_wait_for_request"));
 
     await rpc("tools/call", { name: "hyper_call_join", arguments: {} });
     const conn = await env.waitForConnection();

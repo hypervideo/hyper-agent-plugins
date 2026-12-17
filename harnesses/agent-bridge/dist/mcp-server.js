@@ -15,156 +15,37 @@
  *    session via `notifications/claude/channel`.
  *  - `"codex-queue"`: Queues incoming voice requests directly into the active
  *    Codex thread via `codex queue --thread <id> --resume`.
- *  - `"standard"`: Standard MCP server for Antigravity or any MCP host.
+ *  - `"standard"`: Standard MCP server for Antigravity or any MCP host
+ *    (exposes `hyper_call_wait_for_request` for polling incoming turns).
  */
-import { spawn } from "node:child_process";
-import { closeSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
-import { homedir } from "node:os";
-import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { listActiveCallSessions, loadStoredAuth, pollDeviceLogin, startDeviceLogin, } from "./auth.js";
+import { isPluginCachePath, queueIntoCodexThread, resolveActiveCodexSession, } from "./codex-queue.js";
 import { HyperCallSession, } from "./session.js";
-export function inferCodexHome(cwdHint) {
-    if (process.env.CODEX_HOME?.trim()) {
-        return process.env.CODEX_HOME.trim();
-    }
-    const probe = resolve(cwdHint || process.cwd());
-    const marker = `${join("plugins", "cache")}`;
-    const idx = probe.indexOf(marker);
-    if (idx > 0) {
-        return probe.slice(0, idx).replace(/[/\\]+$/, "");
-    }
-    return join(homedir(), ".codex");
-}
-function isPluginCachePath(pathStr) {
-    const normalized = pathStr.replaceAll("\\", "/");
-    return normalized.includes("/plugins/cache/");
-}
-function readFirstLine(filePath) {
-    let fd = null;
-    try {
-        fd = openSync(filePath, "r");
-        const buf = Buffer.alloc(4096);
-        const bytes = readSync(fd, buf, 0, buf.length, 0);
-        const chunk = buf.toString("utf8", 0, bytes);
-        const nl = chunk.indexOf("\n");
-        return (nl >= 0 ? chunk.slice(0, nl) : chunk).trim();
-    }
-    catch {
-        return null;
-    }
-    finally {
-        if (fd !== null) {
-            try {
-                closeSync(fd);
-            }
-            catch {
-                // Ignore close errors.
-            }
-        }
-    }
-}
-function findLatestCodexRollout(codexHome, preferredCwd) {
-    const sessionsRoot = join(codexHome, "sessions");
-    const candidates = [];
-    const collect = (dir, depth) => {
-        if (depth > 4)
-            return;
-        let entries;
-        try {
-            entries = readdirSync(dir, { withFileTypes: true });
-        }
-        catch {
-            return;
-        }
-        for (const entry of entries) {
-            const full = join(dir, entry.name);
-            if (entry.isDirectory()) {
-                collect(full, depth + 1);
-            }
-            else if (entry.isFile() &&
-                entry.name.startsWith("rollout-") &&
-                entry.name.endsWith(".jsonl")) {
-                try {
-                    candidates.push({ path: full, mtimeMs: statSync(full).mtimeMs });
-                }
-                catch {
-                    // Ignore races.
-                }
-            }
-        }
+function textResult(data) {
+    return {
+        content: [
+            {
+                type: "text",
+                text: typeof data === "string" ? data : JSON.stringify(data, null, 2),
+            },
+        ],
     };
-    collect(sessionsRoot, 0);
-    if (candidates.length === 0)
-        return null;
-    candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
-    let latestAny = null;
-    const limit = Math.min(candidates.length, 15);
-    for (let i = 0; i < limit; i++) {
-        const line = readFirstLine(candidates[i].path);
-        if (!line)
-            continue;
-        try {
-            const parsed = JSON.parse(line);
-            const id = parsed.payload?.id ?? parsed.payload?.session_id;
-            const rolloutCwd = parsed.payload?.cwd;
-            if (typeof id !== "string" || !id)
-                continue;
-            const found = {
-                threadId: id,
-                ...(typeof rolloutCwd === "string" && rolloutCwd ? { cwd: rolloutCwd } : {}),
-                codexHome,
-            };
-            if (!latestAny)
-                latestAny = found;
-            if (preferredCwd && rolloutCwd && resolve(rolloutCwd) === resolve(preferredCwd)) {
-                return found;
-            }
-        }
-        catch {
-            // Skip unreadable rollout header.
-        }
-    }
-    return latestAny;
 }
-export function resolveActiveCodexSession(cwd, codexHomeHint) {
-    const codexHome = codexHomeHint ?? inferCodexHome(cwd);
-    const effectiveCwd = cwd && !isPluginCachePath(cwd) ? cwd : undefined;
-    if (process.env.CODEX_THREAD_ID?.trim()) {
-        return {
-            threadId: process.env.CODEX_THREAD_ID.trim(),
-            ...(effectiveCwd ? { cwd: effectiveCwd } : {}),
-            codexHome,
-        };
-    }
-    const statePath = process.env.HYPER_CODEX_THREAD_FILE?.trim() ||
-        join(homedir(), ".hyper", "codex-threads.json");
-    try {
-        const raw = JSON.parse(readFileSync(statePath, "utf8"));
-        if (effectiveCwd &&
-            raw.byCwd &&
-            typeof raw.byCwd[effectiveCwd] === "string" &&
-            raw.byCwd[effectiveCwd]) {
-            return { threadId: raw.byCwd[effectiveCwd], cwd: effectiveCwd, codexHome };
-        }
-        if (typeof raw.latest === "string" && raw.latest) {
-            return {
-                threadId: raw.latest,
-                ...(typeof raw.latestCwd === "string" && raw.latestCwd
-                    ? { cwd: raw.latestCwd }
-                    : effectiveCwd
-                        ? { cwd: effectiveCwd }
-                        : {}),
-                codexHome,
-            };
-        }
-    }
-    catch {
-        // Ignore missing/unreadable thread map and fall back to Codex rollout sessions.
-    }
-    return findLatestCodexRollout(codexHome, effectiveCwd);
-}
-const BUILTIN_TOOLS = [
+const WAIT_FOR_REQUEST_TOOL = {
+    name: "hyper_call_wait_for_request",
+    description: "Wait for the next spoken request from a participant in the connected Hyper call (or return immediately if one is already waiting).",
+    inputSchema: {
+        type: "object",
+        properties: {
+            timeout_ms: {
+                type: "number",
+                description: "Maximum time to wait in milliseconds (default 30000, max 120000).",
+            },
+        },
+    },
+};
+const COMMON_BUILTIN_TOOLS = [
     {
         name: "hyper_call_login",
         description: "Sign in to your Hyper account once (RFC 8628 device flow, saved to ~/.hyper/auth.json) so `hyper_call_join` and canonical Hyper MCP tools work with zero arguments.",
@@ -244,21 +125,8 @@ const BUILTIN_TOOLS = [
         },
     },
     {
-        name: "hyper_call_wait_for_request",
-        description: "Wait for the next spoken request from a participant in the connected Hyper call (or return immediately if one is already waiting).",
-        inputSchema: {
-            type: "object",
-            properties: {
-                timeout_ms: {
-                    type: "number",
-                    description: "Maximum time to wait in milliseconds (default 30000, max 120000).",
-                },
-            },
-        },
-    },
-    {
         name: "hyper_call_report_tool",
-        description: "Report live progress on the active Hyper call task so participants see what you are working on in the agent tile's task list.",
+        description: "Report a live progress step on the active Hyper call task so participants see what you are working on in the agent tile's task list.",
         inputSchema: {
             type: "object",
             properties: {
@@ -266,26 +134,12 @@ const BUILTIN_TOOLS = [
                     type: "string",
                     description: "Task/turn ID from the incoming Hyper call request (defaults to active turn).",
                 },
-                tool_call_id: {
-                    type: "string",
-                    description: "Optional identifier for the tool step.",
-                },
-                title: {
+                step: {
                     type: "string",
                     description: "Short human-readable progress step shown on the agent tile.",
                 },
-                kind: {
-                    type: "string",
-                    enum: ["read", "edit", "delete", "move", "search", "execute", "think", "fetch", "other"],
-                    description: "Activity category.",
-                },
-                status: {
-                    type: "string",
-                    enum: ["in_progress", "completed", "failed"],
-                    description: "Step execution phase.",
-                },
             },
-            required: ["status"],
+            required: ["step"],
         },
     },
     {
@@ -351,7 +205,10 @@ const BUILTIN_TOOLS = [
         },
     },
 ];
-const BUILTIN_TOOL_NAMES = new Set(BUILTIN_TOOLS.map((t) => t.name));
+const RESERVED_TOOL_NAMES = new Set([
+    ...COMMON_BUILTIN_TOOLS.map((t) => t.name),
+    WAIT_FOR_REQUEST_TOOL.name,
+]);
 export class HyperMcpServer {
     options;
     input;
@@ -430,7 +287,7 @@ export class HyperMcpServer {
             cwd: this.activeJoinCwd,
             log: this.log,
             onReady: (info) => {
-                this.remoteTools = info.tools.filter((t) => !BUILTIN_TOOL_NAMES.has(t.name));
+                this.remoteTools = info.tools.filter((t) => !RESERVED_TOOL_NAMES.has(t.name));
                 this.sendNotification("notifications/tools/list_changed", {});
             },
             onPrompt: (turn) => this.handleIncomingTurn(turn),
@@ -450,6 +307,12 @@ export class HyperMcpServer {
         });
         return session.readyInfo;
     }
+    builtinTools() {
+        if (this.options.mode === "standard") {
+            return [...COMMON_BUILTIN_TOOLS, WAIT_FOR_REQUEST_TOOL];
+        }
+        return COMMON_BUILTIN_TOOLS;
+    }
     handleIncomingTurn(context) {
         const turnId = context.taskId;
         return new Promise((resolve, reject) => {
@@ -468,15 +331,17 @@ export class HyperMcpServer {
                 }
             };
             context.signal.addEventListener("abort", onAbort, { once: true });
-            const waiter = this.waiters.shift();
-            if (waiter) {
-                clearTimeout(waiter.timer);
-                waiter.resolve(pending);
+            if (this.options.mode === "standard") {
+                const waiter = this.waiters.shift();
+                if (waiter) {
+                    clearTimeout(waiter.timer);
+                    waiter.resolve(pending);
+                }
+                else {
+                    this.unconsumedTurnIds.push(turnId);
+                }
             }
-            else {
-                this.unconsumedTurnIds.push(turnId);
-            }
-            if (this.options.mode === "claude-channel") {
+            else if (this.options.mode === "claude-channel") {
                 this.sendNotification("notifications/claude/channel", {
                     content: context.prompt,
                     meta: {
@@ -489,38 +354,14 @@ export class HyperMcpServer {
                 });
             }
             else if (this.options.mode === "codex-queue") {
-                this.queueIntoCodexThread(turnId, context.prompt);
+                queueIntoCodexThread({
+                    resolved: this.pinnedCodexSession,
+                    turnId,
+                    prompt: context.prompt,
+                    fallbackCwd: this.activeJoinCwd,
+                    log: this.log,
+                });
             }
-        });
-    }
-    queueIntoCodexThread(turnId, prompt) {
-        const resolved = this.pinnedCodexSession ?? resolveActiveCodexSession(this.activeJoinCwd);
-        if (!resolved) {
-            this.log(`No active Codex thread ID found for turn ${turnId}; call hyper_call_wait_for_request or ensure Codex session rollouts exist.`);
-            return;
-        }
-        const message = [
-            `[Hyper Call Voice Request — turn_id: ${turnId}]`,
-            prompt,
-            "",
-            `Handle this request and ALWAYS finish by calling \`hyper_call_reply\` with turn_id="${turnId}" and a concise plain-text spoken answer.`,
-        ].join("\n");
-        const codexBin = process.env.HYPER_CODEX_BIN?.trim() || "codex";
-        const childEnv = {
-            ...process.env,
-            ...(resolved.codexHome ? { CODEX_HOME: resolved.codexHome } : {}),
-        };
-        const child = spawn(codexBin, ["queue", "--thread", resolved.threadId, "--message", message, "--resume"], {
-            stdio: ["ignore", "pipe", "pipe"],
-            env: childEnv,
-        });
-        child.stderr.on("data", (chunk) => {
-            const text = chunk.toString("utf8").trim();
-            if (text)
-                this.log(`[codex queue] ${text}`);
-        });
-        child.on("error", (err) => {
-            this.log(`[codex queue] failed to spawn ${codexBin}: ${err.message}`);
         });
     }
     cleanupSession(reason, disconnect = true) {
@@ -559,7 +400,7 @@ export class HyperMcpServer {
                 "Hyper Call Channel is active (backed by local `hyper-headless-cli` + Hyper canonical `/mcp`).",
                 "Sign in once with `/hyper:login` (`hyper_call_login`), then call `hyper_call_join` with NO arguments to join your active Hyper call as an Agent tile.",
                 'Incoming spoken requests arrive as `<channel source="hyper" turn_id="...">` events.',
-                "While working, report milestones with `hyper_call_report_tool` so the tile's task list stays up to date.",
+                "While working, report milestones with `hyper_call_report_tool` (`{ turn_id, step }`) so the tile's task list stays up to date.",
                 "Use canonical Hyper MCP tools (chat, canvas, docs) only when requested or needed, and ALWAYS finish each task by calling `hyper_call_reply` with `turn_id` and a concise plain-text spoken `answer`.",
                 "Call `hyper_call_leave` when done.",
             ].join("\n");
@@ -569,13 +410,13 @@ export class HyperMcpServer {
                 "Hyper Call Codex Plugin is active (backed by local `hyper-headless-cli` + Hyper canonical `/mcp`).",
                 "Sign in once via `hyper_call_login`, then call `hyper_call_join` with NO arguments to join your active Hyper call.",
                 "Incoming spoken requests are queued directly into your active Codex thread with a `turn_id`.",
-                "Optionally report tile progress with `hyper_call_report_tool`, and ALWAYS finish by calling `hyper_call_reply` with `turn_id` and a concise plain-text spoken `answer`.",
+                "Optionally report tile progress with `hyper_call_report_tool` (`{ turn_id, step }`), and ALWAYS finish by calling `hyper_call_reply` with `turn_id` and a concise plain-text spoken `answer`.",
             ].join("\n");
         }
         return [
             "Hyper Call MCP bridge (backed by local `hyper-headless-cli` + Hyper canonical `/mcp`).",
             "Sign in once via `hyper_call_login`, then call `hyper_call_join` with NO arguments to join your active Hyper call.",
-            "Use `hyper_call_wait_for_request` to receive spoken requests, `hyper_call_report_tool` to update the tile task list, `hyper_call_tool` (or proxied Hyper MCP tools) for chat/canvas/docs, and finish each request with `hyper_call_reply`.",
+            "Use `hyper_call_wait_for_request` to receive spoken requests, `hyper_call_report_tool` (`{ turn_id, step }`) to update the tile task list, `hyper_call_tool` (or proxied Hyper MCP tools) for chat/canvas/docs, and finish each request with `hyper_call_reply`.",
         ].join("\n");
     }
     async handleMessage(msg) {
@@ -609,7 +450,7 @@ export class HyperMcpServer {
         }
         if (method === "tools/list" && id !== undefined) {
             this.sendResult(id, {
-                tools: [...BUILTIN_TOOLS, ...this.remoteTools],
+                tools: [...this.builtinTools(), ...this.remoteTools],
             });
             return;
         }
@@ -679,33 +520,19 @@ export class HyperMcpServer {
                     if (pending.error) {
                         throw new Error(pending.error);
                     }
-                    return {
-                        content: [
-                            {
-                                type: "text",
-                                text: JSON.stringify({
-                                    signedIn: true,
-                                    apiUrl: start.apiUrl,
-                                    message: "Signed in to Hyper. You can now call `hyper_call_join` with no arguments.",
-                                }, null, 2),
-                            },
-                        ],
-                    };
+                    return textResult({
+                        signedIn: true,
+                        apiUrl: start.apiUrl,
+                        message: "Signed in to Hyper. You can now call `hyper_call_join` with no arguments.",
+                    });
                 }
-                return {
-                    content: [
-                        {
-                            type: "text",
-                            text: JSON.stringify({
-                                signedIn: false,
-                                userCode: start.userCode,
-                                verificationUrl: start.verificationUriComplete,
-                                expiresInSeconds: start.expiresInSeconds,
-                                message: `Open ${start.verificationUriComplete} in your browser and approve code ${start.userCode}. Once approved, call \`hyper_call_join\` with no arguments.`,
-                            }, null, 2),
-                        },
-                    ],
-                };
+                return textResult({
+                    signedIn: false,
+                    userCode: start.userCode,
+                    verificationUrl: start.verificationUriComplete,
+                    expiresInSeconds: start.expiresInSeconds,
+                    message: `Open ${start.verificationUriComplete} in your browser and approve code ${start.userCode}. Once approved, call \`hyper_call_join\` with no arguments.`,
+                });
             }
             case "hyper_call_sessions": {
                 const sessions = await listActiveCallSessions({
@@ -713,17 +540,13 @@ export class HyperMcpServer {
                     meetingCode: typeof args.meeting_code === "string" ? args.meeting_code : undefined,
                     authPath: this.options.authPath,
                 });
-                return {
-                    content: [{ type: "text", text: JSON.stringify({ sessions }, null, 2) }],
-                };
+                return textResult({ sessions });
             }
             case "hyper_call_join": {
                 const info = await this.joinCall({
                     meetingCode: typeof args.meeting_code === "string" && args.meeting_code.trim()
                         ? args.meeting_code.trim()
-                        : typeof args.link === "string" && args.link.trim()
-                            ? args.link.trim()
-                            : undefined,
+                        : undefined,
                     sessionId: typeof args.session_id === "string" ? args.session_id : undefined,
                     displayName: typeof args.name === "string" ? args.name : undefined,
                     apiUrl: typeof args.api_url === "string" ? args.api_url : undefined,
@@ -733,25 +556,18 @@ export class HyperMcpServer {
                         : undefined,
                     cwd: typeof args.cwd === "string" ? args.cwd : undefined,
                 });
-                return {
-                    content: [
-                        {
-                            type: "text",
-                            text: JSON.stringify({
-                                connected: true,
-                                sessionId: info.sessionId,
-                                meetingCode: info.meetingCode,
-                                meetingName: info.meetingName,
-                                participantId: info.participantId,
-                                voiceEnabled: info.voiceEnabled,
-                                wakeWordAvailable: info.wakeWordAvailable,
-                                listenMode: info.wakeWordAvailable ? "wakeWord" : "manual",
-                                mcpUrl: info.mcpUrl,
-                                meetingTools: this.remoteTools.map((t) => t.name),
-                            }, null, 2),
-                        },
-                    ],
-                };
+                return textResult({
+                    connected: true,
+                    sessionId: info.sessionId,
+                    meetingCode: info.meetingCode,
+                    meetingName: info.meetingName,
+                    participantId: info.participantId,
+                    voiceEnabled: info.voiceEnabled,
+                    wakeWordAvailable: info.wakeWordAvailable,
+                    listenMode: info.wakeWordAvailable ? "wakeWord" : "manual",
+                    mcpUrl: info.mcpUrl,
+                    meetingTools: this.remoteTools.map((t) => t.name),
+                });
             }
             case "hyper_call_status": {
                 const storedAuth = loadStoredAuth(this.options.authPath);
@@ -761,37 +577,33 @@ export class HyperMcpServer {
                     received_at: t.receivedAt,
                     prompt_preview: t.context.prompt.slice(0, 200),
                 }));
-                return {
-                    content: [
-                        {
-                            type: "text",
-                            text: JSON.stringify({
-                                connected: this.isConnected(),
-                                signedIn: storedAuth !== null && storedAuth.expiresAtMs > Date.now(),
-                                pendingLogin: this.pendingLogin && !this.pendingLogin.completed && !this.pendingLogin.error
-                                    ? {
-                                        userCode: this.pendingLogin.start.userCode,
-                                        verificationUrl: this.pendingLogin.start.verificationUriComplete,
-                                    }
-                                    : null,
-                                phase: this.session?.phase ?? "closed",
-                                tileState: this.session?.tileState ?? "idle",
-                                listening: this.session?.listening ?? false,
-                                listenMode: this.session?.listenMode ?? "manual",
-                                wakeWordAvailable: this.session?.wakeWordAvailable ?? false,
-                                voiceEnabled: this.session?.readyInfo?.voiceEnabled ?? false,
-                                sessionId: this.session?.currentSessionId ?? null,
-                                meetingCode: this.session?.readyInfo?.meetingCode ?? null,
-                                meetingName: this.session?.readyInfo?.meetingName ?? null,
-                                tasks: this.session?.tasks ?? [],
-                                pendingTurns: pending,
-                                meetingTools: this.remoteTools.map((t) => t.name),
-                            }, null, 2),
-                        },
-                    ],
-                };
+                return textResult({
+                    connected: this.isConnected(),
+                    signedIn: storedAuth !== null && storedAuth.expiresAtMs > Date.now(),
+                    pendingLogin: this.pendingLogin && !this.pendingLogin.completed && !this.pendingLogin.error
+                        ? {
+                            userCode: this.pendingLogin.start.userCode,
+                            verificationUrl: this.pendingLogin.start.verificationUriComplete,
+                        }
+                        : null,
+                    phase: this.session?.phase ?? "closed",
+                    tileState: this.session?.tileState ?? "idle",
+                    listening: this.session?.listening ?? false,
+                    listenMode: this.session?.listenMode ?? "manual",
+                    wakeWordAvailable: this.session?.wakeWordAvailable ?? false,
+                    voiceEnabled: this.session?.readyInfo?.voiceEnabled ?? false,
+                    sessionId: this.session?.currentSessionId ?? null,
+                    meetingCode: this.session?.readyInfo?.meetingCode ?? null,
+                    meetingName: this.session?.readyInfo?.meetingName ?? null,
+                    tasks: this.session?.tasks ?? [],
+                    pendingTurns: pending,
+                    meetingTools: this.remoteTools.map((t) => t.name),
+                });
             }
             case "hyper_call_wait_for_request": {
+                if (this.options.mode !== "standard") {
+                    throw new Error("`hyper_call_wait_for_request` is only available in standard MCP mode.");
+                }
                 if (!this.isConnected()) {
                     throw new Error("Not connected to a Hyper call. Call `hyper_call_join` first.");
                 }
@@ -801,20 +613,13 @@ export class HyperMcpServer {
                     const nextId = this.unconsumedTurnIds.shift();
                     const turn = this.pendingTurns.get(nextId);
                     if (turn) {
-                        return {
-                            content: [
-                                {
-                                    type: "text",
-                                    text: JSON.stringify({
-                                        has_request: true,
-                                        turn_id: turn.turnId,
-                                        session_id: turn.context.sessionId,
-                                        speaker: turn.context.speaker,
-                                        prompt: turn.context.prompt,
-                                    }, null, 2),
-                                },
-                            ],
-                        };
+                        return textResult({
+                            has_request: true,
+                            turn_id: turn.turnId,
+                            session_id: turn.context.sessionId,
+                            speaker: turn.context.speaker,
+                            prompt: turn.context.prompt,
+                        });
                     }
                 }
                 const awaited = await new Promise((resolve) => {
@@ -829,65 +634,33 @@ export class HyperMcpServer {
                     this.waiters.push(waiter);
                 });
                 if (!awaited) {
-                    return {
-                        content: [
-                            {
-                                type: "text",
-                                text: JSON.stringify({
-                                    has_request: false,
-                                    connected: this.isConnected(),
-                                }),
-                            },
-                        ],
-                    };
+                    return textResult({
+                        has_request: false,
+                        connected: this.isConnected(),
+                    });
                 }
-                return {
-                    content: [
-                        {
-                            type: "text",
-                            text: JSON.stringify({
-                                has_request: true,
-                                turn_id: awaited.turnId,
-                                session_id: awaited.context.sessionId,
-                                speaker: awaited.context.speaker,
-                                prompt: awaited.context.prompt,
-                            }, null, 2),
-                        },
-                    ],
-                };
+                return textResult({
+                    has_request: true,
+                    turn_id: awaited.turnId,
+                    session_id: awaited.context.sessionId,
+                    speaker: awaited.context.speaker,
+                    prompt: awaited.context.prompt,
+                });
             }
             case "hyper_call_report_tool": {
                 const turn = this.resolveActiveTurn(args.turn_id);
                 if (!turn) {
                     throw new Error("No active Hyper call turn to report progress against.");
                 }
-                const status = args.status;
-                const title = typeof args.title === "string" ? args.title : undefined;
-                const kind = (typeof args.kind === "string" ? args.kind : "other");
-                let toolCallId = typeof args.tool_call_id === "string" ? args.tool_call_id : undefined;
-                if (status === "in_progress") {
-                    toolCallId = turn.context.emitToolStart(title ?? "Working…", kind, toolCallId);
+                const step = typeof args.step === "string" ? args.step.trim() : "";
+                if (!step) {
+                    throw new Error("`step` must be a non-empty string.");
                 }
-                else {
-                    const id = toolCallId ?? "step";
-                    turn.context.emitToolUpdate(id, status, title);
-                    toolCallId = id;
-                }
-                return {
-                    content: [
-                        {
-                            type: "text",
-                            text: JSON.stringify({ ok: true, tool_call_id: toolCallId, status }),
-                        },
-                    ],
-                };
+                turn.context.emitProgress(step);
+                return textResult({ ok: true, turn_id: turn.turnId, step });
             }
             case "hyper_call_reply": {
-                const rawAnswer = typeof args.answer === "string"
-                    ? args.answer
-                    : typeof args.text === "string"
-                        ? args.text
-                        : "";
+                const rawAnswer = typeof args.answer === "string" ? args.answer : "";
                 if (!rawAnswer.trim()) {
                     throw new Error("`answer` must be a non-empty string.");
                 }
@@ -901,14 +674,7 @@ export class HyperMcpServer {
                 this.pendingTurns.delete(turn.turnId);
                 this.unconsumedTurnIds = this.unconsumedTurnIds.filter((id) => id !== turn.turnId);
                 turn.resolve({ answer: rawAnswer, tileSummary });
-                return {
-                    content: [
-                        {
-                            type: "text",
-                            text: JSON.stringify({ ok: true, turn_id: turn.turnId }),
-                        },
-                    ],
-                };
+                return textResult({ ok: true, turn_id: turn.turnId });
             }
             case "hyper_call_say": {
                 if (!this.isConnected() || !this.session) {
@@ -919,9 +685,7 @@ export class HyperMcpServer {
                     throw new Error("`text` must be a non-empty string.");
                 }
                 this.session.say(text);
-                return {
-                    content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
-                };
+                return textResult({ ok: true });
             }
             case "hyper_call_tool": {
                 if (!this.isConnected() || !this.session) {
@@ -944,9 +708,7 @@ export class HyperMcpServer {
             case "hyper_call_leave": {
                 this.cleanupSession("Left call by user request");
                 this.sendNotification("notifications/tools/list_changed", {});
-                return {
-                    content: [{ type: "text", text: JSON.stringify({ disconnected: true }) }],
-                };
+                return textResult({ disconnected: true });
             }
             default: {
                 if (!this.isConnected() || !this.session) {
@@ -962,4 +724,3 @@ export class HyperMcpServer {
         }
     }
 }
-//# sourceMappingURL=mcp-server.js.map

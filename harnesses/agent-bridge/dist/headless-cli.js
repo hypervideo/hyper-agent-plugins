@@ -12,7 +12,7 @@ import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { parseBridgeEvent, serializeBridgeCommand, } from "./protocol.js";
+import { parseBridgeEvent, } from "./protocol.js";
 export function resolveHeadlessCliBinary(explicit) {
     if (explicit?.trim()) {
         return explicit.trim();
@@ -72,7 +72,7 @@ export class HyperHeadlessProcess extends EventEmitter {
                 return;
             }
             this.emit("event", event);
-            this.emit(event.type, event);
+            this.emit(event.type === "error" ? "bridgeError" : event.type, event);
         });
         if (child.stderr) {
             const errRl = createInterface({ input: child.stderr, crlfDelay: Infinity });
@@ -136,7 +136,7 @@ export class HyperHeadlessProcess extends EventEmitter {
         if (!this.isOpen || !this.child.stdin || this.child.stdin.destroyed) {
             return;
         }
-        this.child.stdin.write(`${serializeBridgeCommand(command)}\n`);
+        this.child.stdin.write(`${JSON.stringify(command)}\n`);
     }
     sendProgress(taskId, step) {
         this.send({ type: "task_progress", task_id: taskId, step });
@@ -154,13 +154,6 @@ export class HyperHeadlessProcess extends EventEmitter {
     }
     sendSay(text) {
         this.send({ type: "say", text });
-    }
-    setName(name, wakeNames) {
-        this.send({
-            type: "set_name",
-            name,
-            ...(wakeNames ? { wake_names: wakeNames } : {}),
-        });
     }
     leave() {
         if (this.closed)
@@ -180,4 +173,3 @@ export class HyperHeadlessProcess extends EventEmitter {
         timer.unref?.();
     }
 }
-//# sourceMappingURL=headless-cli.js.map

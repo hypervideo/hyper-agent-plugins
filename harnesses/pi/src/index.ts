@@ -15,7 +15,6 @@
  */
 
 import {
-  type AcpToolKind,
   HyperCallSession,
   type HyperLiteMcpClient,
   pollDeviceLogin,
@@ -95,15 +94,6 @@ export interface HyperPiExtensionOptions {
   readonly mcpClient?: HyperLiteMcpClient | null;
 }
 
-function classifyToolKind(toolName: string): AcpToolKind {
-  const lower = toolName.toLowerCase();
-  if (lower.includes("read")) return "read";
-  if (lower.includes("edit") || lower.includes("write")) return "edit";
-  if (lower.includes("grep") || lower.includes("find") || lower.includes("search")) return "search";
-  if (lower.includes("bash") || lower.includes("exec")) return "execute";
-  return "other";
-}
-
 function extractAssistantText(message: PiEventPayload["message"] | undefined): string {
   if (!message || message.role !== "assistant") return "";
   if (typeof message.content === "string") return message.content.trim();
@@ -126,8 +116,6 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
       readonly resolve: (answer: string) => void;
       lastAssistantText: string;
     } | null = null;
-    const inflightTools = new Map<string, string>();
-    let turnQueue: Promise<void> = Promise.resolve();
     let meetingToolNames: string[] = [];
 
     const updateUi = (phase: "off" | "connecting" | "ready" | "working", detail?: string) => {
@@ -197,13 +185,13 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
             name: "pi",
             title: "Pi",
             version: "0.2.0",
-            program: "pi",
           },
           meetingCode: meetingArg.trim() || undefined,
           cliBin: extOptions.cliBin,
           cliCommand: extOptions.cliCommand,
           mcpClient: extOptions.mcpClient,
           cwd: ctx.cwd ?? process.cwd(),
+          serializePrompts: true,
           onReady: (info) => {
             meetingToolNames = info.tools.map((t) => t.name);
             updateUi("ready");
@@ -212,59 +200,45 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
               "info",
             );
           },
-          onPrompt: (turn) => {
-            const run = turnQueue.then(
-              () =>
-                new Promise<{ answer?: string; stopReason: "end_turn" | "cancelled" }>((resolve) => {
-                  if (turn.signal.aborted) {
-                    resolve({ stopReason: "cancelled" });
-                    return;
+          onPrompt: (turn) =>
+            new Promise<{ answer?: string; stopReason: "end_turn" | "cancelled" }>((resolve) => {
+              if (turn.signal.aborted) {
+                resolve({ stopReason: "cancelled" });
+                return;
+              }
+              updateUi("working", `Request: ${turn.prompt.slice(0, 80)}`);
+
+              const finish = (answer: string) => {
+                updateUi("ready");
+                resolve(
+                  turn.signal.aborted
+                    ? { stopReason: "cancelled" }
+                    : { answer: answer || "Done.", stopReason: "end_turn" },
+                );
+              };
+
+              activeTurn = {
+                context: turn,
+                resolve: finish,
+                lastAssistantText: "",
+              };
+
+              turn.signal.addEventListener(
+                "abort",
+                () => {
+                  if (activeTurn?.context === turn) {
+                    activeTurn = null;
+                    finish("");
                   }
-                  updateUi("working", `Request: ${turn.prompt.slice(0, 80)}`);
-                  inflightTools.clear();
+                },
+                { once: true },
+              );
 
-                  const finish = (answer: string) => {
-                    for (const [, acpId] of inflightTools) {
-                      turn.emitToolUpdate(acpId, turn.signal.aborted ? "failed" : "completed");
-                    }
-                    inflightTools.clear();
-                    updateUi("ready");
-                    resolve(
-                      turn.signal.aborted
-                        ? { stopReason: "cancelled" }
-                        : { answer: answer || "Done.", stopReason: "end_turn" },
-                    );
-                  };
-
-                  activeTurn = {
-                    context: turn,
-                    resolve: finish,
-                    lastAssistantText: "",
-                  };
-
-                  turn.signal.addEventListener(
-                    "abort",
-                    () => {
-                      if (activeTurn?.context === turn) {
-                        activeTurn = null;
-                        finish("");
-                      }
-                    },
-                    { once: true },
-                  );
-
-                  pi.sendUserMessage(
-                    `[Hyper Call Context]\n${turn.systemInstructions}\n\n[Spoken Request]\n${turn.prompt}`,
-                    { deliverAs: "steer" },
-                  );
-                }),
-            );
-            turnQueue = run.then(
-              () => undefined,
-              () => undefined,
-            );
-            return run;
-          },
+              pi.sendUserMessage(
+                `[Hyper Call Context]\n${turn.systemInstructions}\n\n[Spoken Request]\n${turn.prompt}`,
+                { deliverAs: "steer" },
+              );
+            }),
         });
 
         session = nextSession;
@@ -311,28 +285,16 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
     pi.on("tool_execution_start", (event, ctx) => {
       latestCtx = ctx;
       if (!activeTurn || !event.toolName) return;
-      const callId = event.toolCallId ?? `${event.toolName}-${Date.now()}`;
-      const acpId = activeTurn.context.emitToolStart(
-        `Running ${event.toolName}`,
-        classifyToolKind(event.toolName),
-        callId,
-      );
-      inflightTools.set(callId, acpId);
+      activeTurn.context.emitProgress(`Running ${event.toolName}`);
       updateUi("working", `Running ${event.toolName}…`);
     });
 
     pi.on("tool_execution_end", (event, ctx) => {
       latestCtx = ctx;
-      if (!activeTurn || !event.toolCallId) return;
-      const acpId = inflightTools.get(event.toolCallId);
-      if (acpId) {
-        inflightTools.delete(event.toolCallId);
-        activeTurn.context.emitToolUpdate(
-          acpId,
-          event.isError ? "failed" : "completed",
-          event.toolName ? `Finished ${event.toolName}` : undefined,
-        );
-      }
+      if (!activeTurn || !event.toolName) return;
+      activeTurn.context.emitProgress(
+        event.isError ? `Failed ${event.toolName}` : `Finished ${event.toolName}`,
+      );
     });
 
     pi.on("message_end", (event, ctx) => {
@@ -428,12 +390,7 @@ export function createHyperPiExtension(extOptions: HyperPiExtensionOptions = {})
         properties: { meeting_code: { type: "string" } },
       },
       execute: async (_id, params, _signal, _onUpdate, ctx) => {
-        const meeting =
-          typeof params.meeting_code === "string"
-            ? params.meeting_code
-            : typeof params.link === "string"
-              ? params.link
-              : "";
+        const meeting = typeof params.meeting_code === "string" ? params.meeting_code : "";
         const res = await joinCall(meeting, ctx);
         return { content: [{ type: "text", text: res }] };
       },

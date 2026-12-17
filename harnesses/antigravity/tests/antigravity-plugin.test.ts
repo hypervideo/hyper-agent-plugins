@@ -1,15 +1,12 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import type { JsonRpcMessage } from "../../agent-bridge/src/protocol.js";
 import { MockHeadlessEnv } from "../../agent-bridge/tests/helpers/mock-headless-env.js";
-import { AntigravityConversationsClient } from "../src/conversations-bridge.js";
 
 const PLUGIN_ROOT = resolve(fileURLToPath(new URL("..", import.meta.url)));
 
@@ -44,49 +41,11 @@ describe("Antigravity (agy) Hyper plugin", () => {
     assert.ok(
       readFileSync(resolve(PLUGIN_ROOT, "rules/AGENTS.md"), "utf8").includes("hyper_call_reply"),
     );
-  });
-
-  it("AntigravityConversationsClient speaks Connect-HTTP with CSRF header", async () => {
-    const received: Array<{ path: string; csrf?: string; proto?: string; body: unknown }> = [];
-    const server = createServer((req, res) => {
-      let body = "";
-      req.on("data", (c) => (body += c));
-      req.on("end", () => {
-        received.push({
-          path: req.url ?? "",
-          csrf: String(req.headers["x-antigravity-csrf-token"] ?? ""),
-          proto: String(req.headers["connect-protocol-version"] ?? ""),
-          body: JSON.parse(body),
-        });
-        res.writeHead(200, { "Content-Type": "application/json" });
-        res.end(
-          JSON.stringify({
-            conversationId: "conv-hyper-1",
-            title: "Hyper Call",
-            tags: ["hyper-call"],
-          }),
-        );
-      });
-    });
-
-    await new Promise<void>((r) => server.listen(0, "127.0.0.1", r));
-    const port = (server.address() as AddressInfo).port;
-    try {
-      const client = new AntigravityConversationsClient({
-        address: `127.0.0.1:${port}`,
-        csrfToken: "csrf-xyz",
-      });
-      const conv = await client.createConversation({
-        title: "Hyper Call",
-        tags: ["hyper-call"],
-      });
-      assert.equal(conv.conversationId, "conv-hyper-1");
-      assert.equal(received[0]?.path, "/product.v1.ConversationService/CreateConversation");
-      assert.equal(received[0]?.csrf, "csrf-xyz");
-      assert.equal(received[0]?.proto, "1");
-    } finally {
-      await new Promise<void>((r) => server.close(() => r()));
-    }
+    assert.ok(
+      readFileSync(resolve(PLUGIN_ROOT, "skills/hyper-call/SKILL.md"), "utf8").includes(
+        "hyper_call_join",
+      ),
+    );
   });
 
   it("spawns scripts/mcp-server.mjs over stdio with Antigravity identity via hyper-headless-cli", async () => {

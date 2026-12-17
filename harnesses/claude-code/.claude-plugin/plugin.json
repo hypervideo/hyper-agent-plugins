@@ -6,8 +6,8 @@
     "name": "Hypervideo",
     "url": "https://hyper.video"
   },
-  "homepage": "https://github.com/hypervideo/hyper-plugins/tree/main/harnesses/claude-code",
-  "repository": "https://github.com/hypervideo/hyper-plugins",
+  "homepage": "https://github.com/hypervideo/hyper-agent-plugins/tree/main/harnesses/claude-code",
+  "repository": "https://github.com/hypervideo/hyper-agent-plugins",
   "license": "MPL-2.0",
   "keywords": ["hyper", "video-call", "channels", "mcp", "voice"],
   "mcpServers": {

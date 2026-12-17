@@ -21,7 +21,6 @@
  */
 
 import {
-  type AcpToolKind,
   HyperCallSession,
   type HyperLiteMcpClient,
   pollDeviceLogin,
@@ -101,31 +100,6 @@ export interface OpenCodeHooks {
   readonly tool?: Record<string, OpenCodeToolDefinition>;
 }
 
-function classifyToolKind(toolName: string): AcpToolKind {
-  const lower = toolName.toLowerCase();
-  if (lower.includes("read") || lower.includes("view") || lower.includes("cat")) return "read";
-  if (lower.includes("edit") || lower.includes("write") || lower.includes("patch")) return "edit";
-  if (lower.includes("delete") || lower.includes("rm")) return "delete";
-  if (
-    lower.includes("grep") ||
-    lower.includes("glob") ||
-    lower.includes("search") ||
-    lower.includes("find")
-  ) {
-    return "search";
-  }
-  if (
-    lower.includes("bash") ||
-    lower.includes("shell") ||
-    lower.includes("exec") ||
-    lower.includes("run")
-  ) {
-    return "execute";
-  }
-  if (lower.includes("fetch") || lower.includes("web") || lower.includes("http")) return "fetch";
-  return "other";
-}
-
 function extractResponseText(
   response: Awaited<ReturnType<OpenCodeSessionClient["prompt"]>>,
 ): string {
@@ -151,8 +125,6 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
     let session: HyperCallSession | null = null;
     let activeOpenCodeSessionId: string | null = null;
     let activeTurn: PromptTurnContext | null = null;
-    const inflightTools = new Map<string, string>();
-    let turnQueue: Promise<void> = Promise.resolve();
     const cwd = ctx.worktree ?? ctx.directory ?? process.cwd();
 
     const notify = async (
@@ -232,7 +204,6 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
           name: "opencode",
           title: pluginOptions.title ?? "OpenCode",
           version: "0.2.0",
-          program: "opencode",
         },
         meetingCode,
         apiUrl: opts.apiUrl,
@@ -240,6 +211,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
         cliCommand: pluginOptions.cliCommand,
         mcpClient: pluginOptions.mcpClient,
         cwd,
+        serializePrompts: true,
         onReady: (info) => {
           const modeNote = info.wakeWordAvailable ? "wake word ready" : "manual listen mode";
           void notify(
@@ -247,46 +219,34 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
             "success",
           );
         },
-        onPrompt: (turn) => {
-          const run = turnQueue.then(async () => {
+        onPrompt: async (turn) => {
+          if (turn.signal.aborted) {
+            return { stopReason: "cancelled" as const };
+          }
+          activeTurn = turn;
+          try {
+            const targetSessionId = await ensureOpenCodeSessionId();
+            const response = await ctx.client.session.prompt({
+              path: { id: targetSessionId },
+              body: {
+                system: turn.systemInstructions,
+                parts: [{ type: "text", text: turn.prompt }],
+              },
+            });
             if (turn.signal.aborted) {
               return { stopReason: "cancelled" as const };
             }
-            activeTurn = turn;
-            inflightTools.clear();
-            try {
-              const targetSessionId = await ensureOpenCodeSessionId();
-              const response = await ctx.client.session.prompt({
-                path: { id: targetSessionId },
-                body: {
-                  system: turn.systemInstructions,
-                  parts: [{ type: "text", text: turn.prompt }],
-                },
-              });
-              if (turn.signal.aborted) {
-                return { stopReason: "cancelled" as const };
-              }
-              const errMsg = response?.data?.info?.error?.message;
-              if (errMsg) {
-                throw new Error(errMsg);
-              }
-              const answer = extractResponseText(response);
-              return { answer: answer || "Done.", stopReason: "end_turn" as const };
-            } finally {
-              for (const [, acpToolId] of inflightTools) {
-                turn.emitToolUpdate(acpToolId, turn.signal.aborted ? "failed" : "completed");
-              }
-              inflightTools.clear();
-              if (activeTurn === turn) {
-                activeTurn = null;
-              }
+            const errMsg = response?.data?.info?.error?.message;
+            if (errMsg) {
+              throw new Error(errMsg);
             }
-          });
-          turnQueue = run.then(
-            () => undefined,
-            () => undefined,
-          );
-          return run;
+            const answer = extractResponseText(response);
+            return { answer: answer || "Done.", stopReason: "end_turn" as const };
+          } finally {
+            if (activeTurn === turn) {
+              activeTurn = null;
+            }
+          }
         },
       });
 
@@ -414,26 +374,12 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
 
       "tool.execute.before"(input) {
         if (!activeTurn) return;
-        const callKey = input.callID ?? `${input.tool}-${Date.now()}`;
-        const acpToolId = activeTurn.emitToolStart(
-          `Running ${input.tool}`,
-          classifyToolKind(input.tool),
-          callKey,
-        );
-        inflightTools.set(callKey, acpToolId);
+        activeTurn.emitProgress(`Running ${input.tool}`);
       },
 
       "tool.execute.after"(input, output) {
-        if (!activeTurn || !input.callID) return;
-        const acpToolId = inflightTools.get(input.callID);
-        if (acpToolId) {
-          inflightTools.delete(input.callID);
-          activeTurn.emitToolUpdate(
-            acpToolId,
-            "completed",
-            output.title || `Finished ${input.tool}`,
-          );
-        }
+        if (!activeTurn) return;
+        activeTurn.emitProgress(output.title || `Finished ${input.tool}`);
       },
 
       tool: {
@@ -461,12 +407,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
             },
           },
           execute: async (args, context) => {
-            const meetingCode =
-              typeof args.meeting_code === "string"
-                ? args.meeting_code
-                : typeof args.link === "string"
-                  ? args.link
-                  : "";
+            const meetingCode = typeof args.meeting_code === "string" ? args.meeting_code : "";
             return await joinCall(meetingCode, { sessionID: context.sessionID });
           },
         },

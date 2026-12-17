@@ -12,10 +12,10 @@
     {
       "name": "hyper",
       "source": "./harnesses/claude-code",
-      "description": "Join live Hyper video calls natively from Claude Code via Channels MCP + /hyper:join, /hyper:leave, and zero-binary ACP fallback",
+      "description": "Join live Hyper video calls natively from Claude Code via Channels MCP + /hyper:join and /hyper:leave",
       "version": "0.1.0",
       "category": "collaboration",
-      "keywords": ["hyper", "video-call", "voice", "channel", "mcp", "acp"]
+      "keywords": ["hyper", "video-call", "voice", "channel", "mcp"]
     }
   ]
 }

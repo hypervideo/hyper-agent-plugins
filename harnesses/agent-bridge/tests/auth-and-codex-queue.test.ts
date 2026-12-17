@@ -20,11 +20,8 @@ import {
   pollDeviceLogin,
   startDeviceLogin,
 } from "../src/auth.js";
-import {
-  HyperMcpServer,
-  inferCodexHome,
-  resolveActiveCodexSession,
-} from "../src/mcp-server.js";
+import { inferCodexHome, resolveActiveCodexSession } from "../src/codex-queue.js";
+import { HyperMcpServer } from "../src/mcp-server.js";
 import { MockHeadlessEnv } from "./helpers/mock-headless-env.js";
 
 function readBody(req: IncomingMessage): Promise<string> {
@@ -41,7 +38,6 @@ describe("OAuth Device Flow + Active Sessions + Codex Queue", () => {
 
   afterEach(async () => {
     delete process.env.HYPER_CODEX_BIN;
-    delete process.env.HYPER_CODEX_THREAD_FILE;
     delete process.env.CODEX_THREAD_ID;
     delete process.env.CODEX_HOME;
     delete process.env.HYPER_TEST_CTRL_PORT;
@@ -195,7 +191,6 @@ writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.arg
     );
     chmodSync(fakeCodex, 0o755);
     process.env.HYPER_CODEX_BIN = fakeCodex;
-    process.env.HYPER_CODEX_THREAD_FILE = join(codexHome, "nonexistent-threads.json");
 
     env = new MockHeadlessEnv();
     await env.start();
@@ -205,7 +200,7 @@ writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({ argv: process.arg
     const output = new PassThrough();
     const server = new HyperMcpServer({
       mode: "codex-queue",
-      identity: { name: "codex", title: "Codex", version: "0.2.0", program: "codex" },
+      identity: { name: "codex", title: "Codex", version: "0.2.0" },
       defaultCwd: cacheDir,
       cliCommand: env.cliCommand,
       mcpClient: null,
