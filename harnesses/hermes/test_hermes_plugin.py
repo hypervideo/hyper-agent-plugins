@@ -330,8 +330,8 @@ class TestHermesHyperPlugin(unittest.IsolatedAsyncioTestCase):
             auth_path = os.path.join(tmp, "auth.json")
             save_stored_auth(
                 {
-                    "apiUrl": "https://api.prod.hyper.video",
-                    "authUrl": "https://auth.prod.hyper.video",
+                    "apiUrl": "https://api.hyper.video",
+                    "authUrl": "https://auth.hyper.video",
                     "clientId": "cid_1",
                     "accessToken": "prod_secret_token",
                     "expiresAtMs": int((time.time() + 3600) * 1000),
@@ -344,7 +344,7 @@ class TestHermesHyperPlugin(unittest.IsolatedAsyncioTestCase):
             os.environ["HYPER_API_URL"] = "   "
             try:
                 origin, tok = resolve_access_token(api_url="  ", auth_path=auth_path) or ("", "")
-                self.assertEqual(origin, "https://api.prod.hyper.video")
+                self.assertEqual(origin, "https://api.hyper.video")
                 self.assertEqual(tok, "prod_secret_token")
 
                 with self.assertRaises(ValueError):

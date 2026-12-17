@@ -577,7 +577,7 @@ export function createHyperOpenCodePlugin(pluginOptions: HyperOpenCodePluginOpti
             api_url: z
               .string()
               .optional()
-              .describe("Optional Hyper API origin (defaults to https://api.prod.hyper.video)."),
+              .describe("Optional Hyper API origin (defaults to https://api.hyper.video)."),
           },
           execute: async (args) => {
             const apiUrl = typeof args.api_url === "string" ? args.api_url : undefined;

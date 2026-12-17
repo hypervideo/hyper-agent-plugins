@@ -55,7 +55,7 @@ const COMMON_BUILTIN_TOOLS = [
             properties: {
                 api_url: {
                     type: "string",
-                    description: "Optional Hyper API origin (defaults to https://api.prod.hyper.video or HYPER_API_URL).",
+                    description: "Optional Hyper API origin (defaults to https://api.hyper.video or HYPER_API_URL).",
                 },
                 auth_url: {
                     type: "string",

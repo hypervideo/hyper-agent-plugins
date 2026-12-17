@@ -1,6 +1,6 @@
 /**
  * Zero-dependency Streamable HTTP MCP client talking directly to `hyper-lite`'s
- * canonical `/mcp` server (`https://api.prod.hyper.video/mcp`) using the
+ * canonical `/mcp` server (`https://api.hyper.video/mcp`) using the
  * user's stored OAuth bearer token (`~/.hyper/auth.json`).
  *
  * Replaces the retired gateway WebSocket MCP tunnel so documents, canvases,
@@ -25,7 +25,7 @@ export interface McpToolCallResult {
 }
 
 export interface HyperLiteMcpClientOptions {
-  /** Base MCP endpoint URL (e.g. `https://api.prod.hyper.video/mcp`). */
+  /** Base MCP endpoint URL (e.g. `https://api.hyper.video/mcp`). */
   readonly url: string;
   /** OAuth bearer access token (`~/.hyper/auth.json`). */
   readonly accessToken: string;

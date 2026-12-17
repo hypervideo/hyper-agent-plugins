@@ -60,7 +60,7 @@ import {
 } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-var DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video";
+var DEFAULT_HYPER_API_URL = "https://api.hyper.video";
 var DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 var AGENT_OAUTH_SCOPES = "calendars:read content:read content:write meetings:read meetings:write workspace-members:read workspaces:read";
 function defaultAuthFilePath() {
@@ -1278,7 +1278,7 @@ var COMMON_BUILTIN_TOOLS = [
       properties: {
         api_url: {
           type: "string",
-          description: "Optional Hyper API origin (defaults to https://api.prod.hyper.video or HYPER_API_URL)."
+          description: "Optional Hyper API origin (defaults to https://api.hyper.video or HYPER_API_URL)."
         },
         auth_url: {
           type: "string",
@@ -1807,7 +1807,7 @@ function createHyperOpenCodePlugin(pluginOptions = {}) {
         hyper_call_login: {
           description: "Sign in to your Hyper account once (RFC 8628 device flow, saved to ~/.hyper/auth.json) so `/hyper join` works with zero arguments.",
           args: {
-            api_url: z.string().optional().describe("Optional Hyper API origin (defaults to https://api.prod.hyper.video).")
+            api_url: z.string().optional().describe("Optional Hyper API origin (defaults to https://api.hyper.video).")
           },
           execute: async (args) => {
             const apiUrl = typeof args.api_url === "string" ? args.api_url : undefined;

@@ -73,7 +73,7 @@ export interface HyperCallSessionReadyInfo {
 export interface HyperCallSessionOptions {
   /** Agent identity shown on the call tile and used for wake-word matching. */
   readonly identity: AgentIdentity;
-  /** Optional Hyper API origin override (defaults to stored auth or `https://api.prod.hyper.video`). */
+  /** Optional Hyper API origin override (defaults to stored auth or `https://api.hyper.video`). */
   readonly apiUrl?: string;
   /** Optional meeting short code when in multiple calls. */
   readonly meetingCode?: string;

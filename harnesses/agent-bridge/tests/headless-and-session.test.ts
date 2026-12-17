@@ -29,7 +29,7 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
     const args = buildHeadlessCliJoinArgs({
       configPath: "/tmp/agent.toml",
       authPath: "/tmp/auth.json",
-      apiUrl: "https://api.prod.hyper.video",
+      apiUrl: "https://api.hyper.video",
       meetingCode: "abc-defg-hij",
       displayName: "Claude Code",
       wakeNames: ["Claude"],
@@ -44,7 +44,7 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
       "--stdio-bridge",
       "--shutdown-on-stdin-close",
       "--api-url",
-      "https://api.prod.hyper.video",
+      "https://api.hyper.video",
       "--meeting-code",
       "abc-defg-hij",
       "--name",
@@ -204,7 +204,7 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
     const requestedProtocolVersions: string[] = [];
 
     const client = new HyperLiteMcpClient({
-      url: "https://api.prod.hyper.video/mcp",
+      url: "https://api.hyper.video/mcp",
       accessToken: "tok_123",
       fetchImpl: async (_input, init) => {
         const headers = (init?.headers ?? {}) as Record<string, string>;
@@ -581,7 +581,7 @@ describe("hyper-headless-cli driver, canonical MCP client & HyperCallSession", (
     let holdNextInit = false;
 
     const client = new HyperLiteMcpClient({
-      url: "https://api.prod.hyper.video/mcp",
+      url: "https://api.hyper.video/mcp",
       accessToken: "tok_stateless",
       fetchImpl: async (_input, init) => {
         const body = JSON.parse(String(init?.body ?? "{}")) as {

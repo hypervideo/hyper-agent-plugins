@@ -6,7 +6,7 @@
  * authenticates both the local headless call client (`POST /v1/agent/join`)
  * and `hyper-lite`'s canonical `/mcp` endpoint.
  */
-export declare const DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video";
+export declare const DEFAULT_HYPER_API_URL = "https://api.hyper.video";
 export declare const DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code";
 export declare const AGENT_OAUTH_SCOPES = "calendars:read content:read content:write meetings:read meetings:write workspace-members:read workspaces:read";
 export interface StoredHyperAuth {

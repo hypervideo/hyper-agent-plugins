@@ -26,7 +26,7 @@ from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Deque, Dict, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
-DEFAULT_HYPER_API_URL = "https://api.prod.hyper.video"
+DEFAULT_HYPER_API_URL = "https://api.hyper.video"
 DEVICE_GRANT_TYPE = "urn:ietf:params:oauth:grant-type:device_code"
 AGENT_OAUTH_SCOPES = (
     "calendars:read content:read content:write meetings:read meetings:write "

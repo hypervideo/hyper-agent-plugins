@@ -169,8 +169,8 @@ describe("OAuth Device Flow + Active Sessions + Codex Queue", () => {
 
     saveStoredAuth(
       {
-        apiUrl: "https://api.prod.hyper.video",
-        authUrl: "https://auth.prod.hyper.video",
+        apiUrl: "https://api.hyper.video",
+        authUrl: "https://auth.hyper.video",
         clientId: "client_1",
         accessToken: "secret_prod_tok",
         expiresAtMs: Date.now() + 60_000,
@@ -183,7 +183,7 @@ describe("OAuth Device Flow + Active Sessions + Codex Queue", () => {
     process.env.HYPER_API_URL = "   ";
     const same = resolveHyperAccessToken({ apiUrl: "   ", authPath });
     assert.deepEqual(same, {
-      apiUrl: "https://api.prod.hyper.video",
+      apiUrl: "https://api.hyper.video",
       accessToken: "secret_prod_tok",
     });
 
